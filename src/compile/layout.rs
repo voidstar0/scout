@@ -431,7 +431,7 @@ impl CompiledModel {
                             native_methods.insert(md, rva);
                         } else {
                             bail!(
-                                "Native hash 0x{hash:016X} cannot be resolved to an RVA (pass --exe game_scarlett_master.exe)"
+                                "Native hash 0x{hash:016X} cannot be resolved to an RVA (pass --exe game.exe)"
                             );
                         }
                     }

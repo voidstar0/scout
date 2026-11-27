@@ -94,7 +94,7 @@ cargo test
 
 Optional environment variables enable extra tests against local game files:
 
-- `SC_TEST_EXE` — path to `game_scarlett_master.exe` (verifies opcode handler bytes and native tables)
+- `SC_TEST_EXE` — path to `game.exe` (verifies opcode handler bytes and native tables)
 - `SC_TEST_SCRIPTS` — directory of extracted `.t59` scripts (verifies role/metadata recovery on real scripts)
 
 ## Architecture

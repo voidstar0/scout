@@ -31,7 +31,7 @@ struct Cli {
     #[arg(short = 'd', long = "dependency", value_name = "PATH")]
     dependencies: Vec<PathBuf>,
 
-    /// Game executable (`game_scarlett_master.exe`) for resolving `[NativeHash]` attributes to wrapper RVAs.
+    /// Game executable (`game.exe`) for resolving `[NativeHash]` attributes to wrapper RVAs.
     #[arg(long, value_name = "PATH")]
     exe: Option<PathBuf>,
 

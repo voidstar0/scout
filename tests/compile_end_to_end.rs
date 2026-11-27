@@ -491,7 +491,7 @@ public static class StructTests
     assert_eq!(res, 209);
 
     // Part 2: struct implementing an interface — exercises bit-40 (`0x100_0000_0000`) value-type
-    // unboxing thunk in vtable (`game_scarlett_master.exe` 03DE5D4A). `RoleIndex::virtual_signature`
+    // unboxing thunk in vtable (`game.exe` 03DE5D4A). `RoleIndex::virtual_signature`
     // intentionally leaves flagged bit-40 virtual targets unresolved without a `virtual-signatures.tsv`
     // entry, while `stack_depth` still reports 0 violations and `Vm` executes bit-40 unboxing.
     let iface_src = r#"
@@ -1085,10 +1085,14 @@ public static class EdgeCases
 
 #[test]
 fn real_game_dependency_and_exe_native_resolution_if_present() {
-    let exe_path = PathBuf::from("/var/lib/qBittorrent/qBittorrent/downloads/G6/game_scarlett_master.exe");
-    let carwash_path = PathBuf::from(
-        "/tmp/g6work/scripts/pack_story000_story000_script.rpf/6f50e302767e8a04/3b13b8d46be6d6d0.t59",
-    );
+    let Some(exe_path) = std::env::var_os("SC_TEST_EXE").map(PathBuf::from) else {
+        return; // Skip gracefully when SC_TEST_EXE is not set.
+    };
+    let Some(scripts_dir) = std::env::var_os("SC_TEST_SCRIPTS").map(PathBuf::from) else {
+        return; // Skip gracefully when SC_TEST_SCRIPTS is not set.
+    };
+    let carwash_path =
+        scripts_dir.join("pack_story000_story000_script.rpf/6f50e302767e8a04/3b13b8d46be6d6d0.t59");
     if !exe_path.exists() || !carwash_path.exists() {
         return; // Skip gracefully in environments without local game binaries.
     }

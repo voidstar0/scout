@@ -38,7 +38,7 @@ pub struct CompileOptions {
     pub program_id: Option<u32>,
     /// Dependency `.t59` programs for resolving imported types/methods.
     pub dependencies: Vec<Arc<Program>>,
-    /// Optional path to `game_scarlett_master.exe` for resolving `[NativeHash]` -> RVA.
+    /// Optional path to `game.exe` for resolving `[NativeHash]` -> RVA.
     pub exe: Option<PathBuf>,
     /// Optional explicit path to the `dotnet` binary.
     pub dotnet: Option<PathBuf>,

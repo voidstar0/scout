@@ -3,7 +3,7 @@
 //! Used by `--verify` and the test suite to:
 //! 1. Verify that compiled `.t59` binaries pass `Program::parse`, `Metadata::parse`,
 //!    `sc-decompiler` (0 unresolved sites in raw & readable modes), `stack_depth`
-//!    (0 stack-balance violations), and `game_scarlett_master.exe` loader invariants.
+//!    (0 stack-balance violations), and `game.exe` loader invariants.
 //! 2. Execute compiled v0x6F bytecode directly to test semantic equivalence with C#/.NET.
 
 use std::collections::HashMap;

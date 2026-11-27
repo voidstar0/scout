@@ -1,6 +1,6 @@
 //! Second batch of operations recovered from the shipped x64 interpreter.
 //!
-//! Every entry was read from its handler in `game_scarlett_master.exe`; docs/vm-semantics.md
+//! Every entry was read from its handler in `game.exe`; docs/vm-semantics.md
 //! lists the handler RVA, operand layout and exact stack effect. Operations whose C# spelling
 //! could differ from the x64 instruction (truncating float conversions, SIMD approximations,
 //! libm calls, integer absolute value) are emitted as named intrinsics with exact arity rather

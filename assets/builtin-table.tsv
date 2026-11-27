@@ -1,5 +1,5 @@
 # Builtin VM type table recovered by emulating the registration function at RVA 03DECAF0 of
-# game_scarlett_master.exe (separate research tooling; evidence in docs/vm-semantics.md).
+# game.exe (separate research tooling; evidence in docs/vm-semantics.md).
 # guard<TAB>rva<TAB>length<TAB>fnv1a64 : executable byte ranges that must match before the table is used.
 # type<TAB>index<TAB>murmur64<TAB>joaat32<TAB>flags<TAB>payload size<TAB>parent index or -<TAB>method count
 # method<TAB>type<TAB>method<TAB>argument slots<TAB>returned slots<TAB>name hash<TAB>wrapper rva
