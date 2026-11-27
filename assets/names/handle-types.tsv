@@ -1,0 +1,38 @@
+type	cells	base	evidence
+void	0		OPEN_TASK_SEQUENCE stores the allocated ID through the caller address at wrapper 0x044C1380 with zero VM result cells.
+bool	1		IS_POSITION_IN_VOLUME_BY_ID at 0x03C19FE0 stores a normalized predicate result from 0x3C1E2F0 in one result cell.
+int	1		GET_PED_WANTED_LEVEL at 0x03E885A0 returns the dword level at +0x5F2C, used by scripts in integer comparisons.
+uint	1		SET_ENTITY_FLAGS_BY_MASK updates bitfields using the mask in a single VM cell.
+byte	1		TRY_GET_CHARACTER_SCRIPT_BINDING writes one byte at 0x13103FF. DOES_CHARACTER_SCRIPT_BINDING_MATCH loads that input from the low byte of one VM cell.
+float	1		SET_WEATHER_WITH_TRANSITION at 0x03E920D0 loads transition duration with movss from one VM cell.
+HashString	1		GET_VOLUME_ID_BY_KEY forwards one 32-bit key to 0x19BAD0, which compares it to name hashes in the volume registry.
+Vector3	2		Two cells both as argument and as result. GET_ENTITY_COORDS 0x03C09D00 writes packed XYZ and IS_POSITION_IN_VOLUME_BY_ID 0x03C19FE0 reads three float lanes from two consecutive VM cells.
+Entity	2		0x3C32630 resolves two cells via 0x7BA630 and accepts ped, vehicle and prop paths.
+Ped	2	Entity	0x526E340 resolves the two-cell handle and requires the ped class.
+Vehicle	2	Entity	0xD35050 resolves the two-cell vehicle handle to its vehicle-specific object.
+Prop	2	Entity	GET_SCRIPT_NAMED_PROP uses the script-scope prop selector and writes a two-cell handle.
+Character	2		0x445600 resolves a two-cell character record. GET_CHARACTER_PED follows that record's live ped reference through 0x4FDEC90.
+VolumeReference	2		0x2082EF0 builds a two-cell handle from a VolumeId. The result is marshalled through volume virtual slot +0x20.
+VolumeId	1		0x4F1F810 indexes the volume table from one scalar ID for IS_POSITION_IN_VOLUME_BY_ID.
+SpatialRegionId	1		0x7BA550 packs the region slot and generation from pool 0x9E576C8; the positional nearest-region search yields the same ID.
+Blip	1		0xD3B910 registers a blip into the manager and returns its scalar ID for the blip style/label and remove operations.
+AnimSceneId	1		CREATE_ANIM_SCENE returns one scene ID and the scene state and release operations resolve it through the animation-scene manager.
+InteractionPromptId	1		Prompt creation and predicate operations resolve scalar prompt IDs through the prompt manager; action lookup takes this ID to find a separate action record.
+InteractionActionId	1		REMOVE_INTERACTION_ACTION forwards a scalar action ID to 0x14F4A00 and dispatches action operation 0x4B.
+TaskSequenceId	1		0x1D888F0 allocates a sequence ID, subsequently validated against the same task-sequence pool via 0x5B26F20.
+Itemset	1		DESTROY_ITEMSET passes the scalar ID to 0xA54D60 for manager operation 0x19; producer 0x03E83890 registers the itemset.
+ScriptId	1		GET_CURRENT_SCRIPT_ID returns the scalar running-script registry identifier consumed by GET_SCRIPT_PLACEMENT_KEY and compared against GET_ENTITY_SCRIPT_ID.
+PlaybackHandle	2		0x1A0D960 resolves the 16-byte playback handle for RELEASE_SCRIPT_PLAYBACK_HANDLE, which clears the caller's value by reference.
+ScenarioPoint	2		GET_SCENARIO_POINT_COORDS resolves the two-cell handle in the scenario point pool at 0x74A300.
+VolumeHandle	1		GET_SCRIPT_NAMED_VOLUME returns named-volume record +4 with -1 for missing. 0xE49DB0 resolves it for IS_POSITION_IN_VOLUME; the distinct VolumeId comes from record +8. CREATE_VOLUME_BY_SHAPE also returns this type, registering a class-0x1A handle at 0x1FBBB50.
+ScriptGuid	2		0x20F3370 copies the 16 bytes at +0x410 of the script record. Stage reporting forwards that pair as the script instance identity.
+ScriptCallbackId	1		0x5F2F00 allocates a per-script scheduling record and 0x17BB760 finds and removes the record using its ID.
+EntityReferenceId	1		0x3123E0 allocates an indexed record holding the entity pointer at +0x10, and 0x11A3EA0 releases the record using its scalar ID.
+ControlTargetId	1		0x3CE29D0 reads the qword ID from its keyed registry; 0x17CA600 resolves the full-width ID for SET_CONTROL_TARGET_RATIO and override operations.
+EntityRecordId	1		0xB1ED80 searches the separate 0x68-byte record array by scalar ID for the existence and data-copy operations.
+EntityCallbackHandle	2		0x37D3EF0 registers callbacks into an entity component key bucket, returning a two-cell registration used by 0x37D4820 when unregistering.
+ulong	1		SET_ENTITY_FLAGS_BY_MASK clips its one-cell mask to 61 usable bits in 0x2083540; the caller uses bit 33.
+ModelId	1		GET_ENTITY_MODEL_ID reads the 64-bit asset record field at +0x60. GET_MODEL_DIMENSIONS uses 0xBF810 to find the model from that ID.
+PlayerRecordId	1		0x51CCAF0 resolves the active player's record and returns its +4 dword. 0x1B36C20 consumes the ID to retrieve that record.
+PromptId	1		DOES_PROMPT_EXIST uses 0x8BC570 and runtime type hash 0x658AF017. InteractionPromptId uses the distinct 0xFE7230 resolver.
+ControlFlagRequestId	1		0x41CA200 packs the token used by both registration variants. 0x6CCF28 matches it in the same control request table to remove the record.

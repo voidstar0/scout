@@ -1,0 +1,173 @@
+# murmur64	joaat32	name	evidence
+0x013772C948F373B3	0xA44CD273	EVENT_PERSCHAR_PED_SPAWNED	dual-hash verified; dictionary.txt
+0x02F0E42917CAEED4	0x52AE9189	EVENT_PLAYER_PROMPT_TRIGGERED	dual-hash verified; dictionary.txt
+0x06A3CDF0B6F93F3C	0x18188027	Matrix44	dual-hash verified; case-restored existing candidate
+0x0B587787894590F3	0x2E49E9CC	EVENT_PED_EXITED_TRANSPORT	dual-hash verified; case-restored existing candidate
+0x0BE7505715C1FFEC	0x42617404	EVENT_ENTITY_DISARMED	dual-hash verified; dictionary.txt
+0x0FCE713EBE7E80B9	0xF79F5B8B	EVENT_ENTITY_EXPLOSION	dual-hash verified; dictionary.txt
+0x115109D07CAECC08	0x049D8C51	EVENT_AGGRO	dual-hash verified; case-restored existing candidate
+0x14F820A30449A283	0x12AB59DE	EVENT_PLAYER_GREETED_PED	dual-hash verified; dictionary.txt
+0x166BE46BCE984ABD	0x50870403	EVENT_CHALLENGE_GOAL_COMPLETE	dual-hash verified; dictionary.txt
+0x19C4A58870497EF4	0xB69B22C7	EVENT_VEHICLE_DESTROYED	dual-hash verified; dictionary.txt
+0x1A773BD9EC59785F	0x60F35A24	EVENT_PED_DESTROYED	dual-hash verified; dictionary.txt
+0x220B065B4FB4538C	0x18DD7C0B	EVENT_CORPSE_DAMAGED	dual-hash verified; case-restored existing candidate
+0x26EE125AC669EE1A	0x1D088AE3	Matrix34	dual-hash verified; dictionary.txt
+0x31582AE89173E110	0x839F30DC	EVENT_SCRIPT_GUNSHOT	dual-hash verified; case-restored existing candidate
+0x3652FD0F869A7C55	0x2CC152B4	EVENT_TEXT_MESSAGE_RECEIVED	dual-hash verified; dictionary.txt
+0x37A581EFE237AAC2	0x93B7032F	EVENT_PLAYER_ESCALATED_PED	dual-hash verified; dictionary.txt
+0x383C089959A083DD	0x75CB3E0C	EVENT_NETWORK_NETWORK_BAIL	dual-hash verified; dictionary.txt
+0x38CF1DAB56A27D13	0xF37D336E	Vector2	dual-hash verified; case-restored existing candidate
+0x398207EDDC3B7FC6	0x7FDA4C5A	EVENT_ENTITY_DESTROYED	dual-hash verified; dictionary.txt
+0x3EB2AC895609B266	0xAAB956CC	EVENT_KNOCKEDOUT	dual-hash verified; dictionary.txt
+0x402894FEF572C26E	0x9B5B1221	EVENT_NETWORK_NETWORK_ROS_CHANGED	dual-hash verified; dictionary.txt
+0x40CA40B379EBBA72	0xEAFAB2A7	EVENT_REAL_ESTATE_OWNER_CHANGED	dual-hash verified; case-restored existing candidate
+0x462762AC1787DA83	0xCE863CA3	EVENT_CRIME_REPORTED	dual-hash verified; dictionary.txt
+0x51CEC1B5B260CF0D	0x5006F91B	EVENT_NETWORK_PED_HAT_SHOT_OFF	dual-hash verified; dictionary.txt
+0x533157A71E11DD0F	0x6BFF0006	EVENT_PLAYER_ANTAGONIZED_PED	dual-hash verified; dictionary.txt
+0x5E52EB9D9FBC8D1D	0x88B9994B	EVENT_NETWORK_PLAYER_JOIN_SCRIPT	dual-hash verified; dictionary.txt
+0x6017878156A78D0B	0xD6947999	Vector4	dual-hash verified; dictionary.txt
+0x66E60C1F1E0F6ED4	0x2BDD985F	EVENT_PED_CREATED	dual-hash verified; dictionary.txt
+0x696369556E8E97F5	0xD7092502	EVENT_PICKUP_CARRIABLE	dual-hash verified; dictionary.txt
+0x6DBFF1BF04A225FF	0x60ED0108	EVENT_NETWORK_PLAYER_MISSED_SHOT	dual-hash verified; dictionary.txt
+0x6ED2559BA0346800	0x22FE0161	EVENT_NETWORK_APP_LAUNCHED	dual-hash verified; dictionary.txt
+0x75E4D9B8B68EB217	0xD72D7FF2	EVENT_NETWORK_CLOUD_EVENT	dual-hash verified; dictionary.txt
+0x75F1730035A942ED	0x7801F196	EVENT_NETWORK_BULLET_IMPACTED_MULTIPLE_PEDS	dual-hash verified; dictionary.txt
+0x76D867C10539C952	0xE4EE4E45	EVENT_NETWORK_PLAYER_COLLECTED_PICKUP	dual-hash verified; dictionary.txt
+0x783918B0CC175C27	0x6BED44FF	EVENT_REAL_ESTATE_BOUNDARY_CHANGED	dual-hash verified; case-restored existing candidate
+0x795ECDB242168087	0xE4769BDC	Pixel	dual-hash verified; case-restored existing candidate
+0x7E190A7B8F0FB943	0xA693E56E	EVENT_NETWORK_PERMISSION_CHECK_RESULT	dual-hash verified; dictionary.txt
+0x800865AB3CF7552F	0x500DE00C	Quaternion	dual-hash verified; dictionary.txt
+0x820F23AB0E3DC65C	0xE4C3E578	EVENT_SCENARIO_REMOVE_PED	dual-hash verified; dictionary.txt
+0x82458AF240880ED7	0xAA6D2DC0	EVENT_DOWNED	dual-hash verified; case-restored existing candidate
+0x8261EFE717D34AE8	0x6AE2133B	EVENT_NETWORK_PED_DISARMED	dual-hash verified; dictionary.txt
+0x839F1D1E0378909C	0xE5EC5018	EVENT_NETWORK_PLAYER_LEFT_SCRIPT	dual-hash verified; dictionary.txt
+0x89EFC2EA1CB4E350	0xBA291CB5	EVENT_NETWORK_REVIVED_ENTITY	dual-hash verified; dictionary.txt
+0x8A2B79B62C89F639	0xC92CDECA	Vector3	dual-hash verified; dictionary.txt
+0x8B5F0F44C7173AC5	0x18010D37	EVENT_ENTITY_DAMAGED	dual-hash verified; dictionary.txt
+0x8E97D19A0028C41F	0xDB3269D0	EVENT_CHALLENGE_REWARD	dual-hash verified; dictionary.txt
+0x93E3BA9CD660F811	0x55F246B7	EntityType	dual-hash verified; dictionary.txt
+0x95D22D18DA3E61F6	0xDE1126F3	EVENT_MISS_INTENDED_TARGET	dual-hash verified; dictionary.txt
+0x9769107122AF9D56	0xA5E4EAF7	EVENT_LOOT	dual-hash verified; dictionary.txt
+0x9894454A197F8FA4	0xCA9EF433	EVENT_PICKUP_SPAWNED	dual-hash verified; dictionary.txt
+0x9C5A3982B72834D5	0x63813030	EVENT_CHALLENGE_GOAL_UPDATE	dual-hash verified; dictionary.txt
+0x9E65E065EF69B175	0x92BF8ECE	EVENT_NETWORK_SYSTEM_SERVICE_EVENT	dual-hash verified; dictionary.txt
+0x9E66C5F3739D29D4	0x0D462872	RPC	dual-hash verified; case-restored existing candidate
+0xAC86DA05A49C0091	0x72B20426	EVENT_CRIME_CONFIRMED	dual-hash verified; dictionary.txt
+0xB61F37D5C22D9BE3	0x545C9E04	EVENT_NETWORK_PRESENCE_STAT_UPDATE	dual-hash verified; dictionary.txt
+0xB6DB1F8E78151353	0x7D1EF05A	EVENT_ITEM_PROMPT_INFO_REQUEST	dual-hash verified; dictionary.txt
+0xB8E9FF21D7C5632D	0x1F689142	EVENT_GET_UP	dual-hash verified; dictionary.txt
+0xBB29CFC4A5ADB8A3	0xBB10C8A0	EVENT_PLAYER_UNABLE_TO_ENTER_VEHICLE	dual-hash verified; dictionary.txt
+0xBD9D40694F1A7A11	0x196B19C8	Broadcast	dual-hash verified; dictionary.txt
+0xBEA4BC75862C44D1	0x9CC3EB89	EVENT_PED_ENTERED_TRANSPORT	dual-hash verified; case-restored existing candidate
+0xC643B0897F2DDC52	0x3B4EC87D	EVENT_PED_EXITING_TRANSPORT	dual-hash verified; case-restored existing candidate
+0xC696DD8E10FC0B69	0x284E1EC8	EVENT_NETWORK_INCAPACITATED_ENTITY	dual-hash verified; dictionary.txt
+0xC937973F322D0006	0x40702B55	EVENT_INVENTORY_ITEM_PICKED_UP	dual-hash verified; dictionary.txt
+0xCEBF0486903CA4FD	0xFD5137A4	EVENT_SCENARIO_ADD_PED	dual-hash verified; dictionary.txt
+0xD314A5F10A446C4A	0xC9AEA93D	EVENT_PED_ENTERING_TRANSPORT	dual-hash verified; case-restored existing candidate
+0xD8D1E775AF1AA0FB	0x09C19B90	EVENT_NETWORK_SIGN_IN_STATE_CHANGED	dual-hash verified; dictionary.txt
+0xDD87DC70CC570C7D	0x213D6AA3	EVENT_NETWORK_CHEAT_TRIGGERED	dual-hash verified; dictionary.txt
+0xE1E2810AA34F6ED6	0xE41EF3B6	EVENT_NETWORK_HOST_MIGRATION	dual-hash verified; dictionary.txt
+0xE48AD6C9C46FF7B5	0x90F48BEB	EVENT_VEHICLE_CREATED	dual-hash verified; dictionary.txt
+0xE624A52D85A21F08	0x319BB142	EVENT_PLAYER_ROBBED_PED	dual-hash verified; dictionary.txt
+0xEAF4B80D77725BC4	0xCF3B2D41	EVENT_STAT_VALUE_CHANGED	dual-hash verified; dictionary.txt
+0xF605D29096A0E779	0x48061112	EVENT_CARRIABLE_UPDATE_CARRY_STATE	dual-hash verified; dictionary.txt
+0xF6B86CAE00E9C4F6	0x14B1352F	EVENT_RAN_OVER_PED	dual-hash verified; dictionary.txt
+0xFB644652F7DA91E2	0xB383EF50	Safe	dual-hash verified; case-restored existing candidate
+0xFB9ED3D410EDB0D9	0xDF490A5D	HashString	dual-hash verified; dictionary.txt
+0xFD49CBE32EAC8BD4	0xCDB85C02	EVENT_SCENARIO_DESTROY_PROP	dual-hash verified; dictionary.txt
+0x01A81E8E33347823	0x4AE55570	System.Guid	dual-hash verified; builtin21 descriptor03DEDAE5 and comparison bindings05DB60BA
+0x8EB0A1C17E9EE6D4	0x06C25483	System.Object	dual-hash verified; builtin type 0 descriptor (assets/builtin-table.tsv)
+0xBE2DE8957CAB54C4	0xA1AD8BC5	System.ValueType	dual-hash verified; builtin type 1 descriptor (assets/builtin-table.tsv)
+0xC6342A7A957D20A2	0xCCDA825F	System.Delegate	dual-hash verified; builtin type 2 descriptor (assets/builtin-table.tsv)
+0xECDFEE16F6986973	0xE2BF88D1	System.MulticastDelegate	dual-hash verified; builtin type 3 descriptor (assets/builtin-table.tsv)
+0xEA56C6ED3F5CAA20	0x042B8172	System.Reflection.MemberInfo	dual-hash verified; builtin type 4 descriptor (assets/builtin-table.tsv)
+0x379FBF1DBAEC6DAB	0x2191C299	System.Type	dual-hash verified; builtin type 5 descriptor (assets/builtin-table.tsv)
+0x24056C9FF378E55C	0x819C32AA	System.String	dual-hash verified; builtin type 6 descriptor (assets/builtin-table.tsv)
+0x105607012918BF16	0xB806C3CD	System.SByte	dual-hash verified; builtin type 7 descriptor (assets/builtin-table.tsv)
+0x6E1483BF754238F4	0x9F18AEFE	System.Byte	dual-hash verified; builtin type 8 descriptor (assets/builtin-table.tsv)
+0x0B7771B1DDAB47E8	0xF061D33B	System.Int16	dual-hash verified; builtin type 9 descriptor (assets/builtin-table.tsv)
+0xA4A05C2061E60600	0x2B71AA3B	System.UInt16	dual-hash verified; builtin type 10 descriptor (assets/builtin-table.tsv)
+0x1153C3E0CBD08DC9	0xE528BF11	System.Int32	dual-hash verified; builtin type 11 descriptor (assets/builtin-table.tsv)
+0xF3D057156DAC898D	0xD48C0C19	System.UInt32	dual-hash verified; builtin type 12 descriptor (assets/builtin-table.tsv)
+0xE7254A339CE0708C	0xBB6E6905	System.Int64	dual-hash verified; builtin type 13 descriptor (assets/builtin-table.tsv)
+0xDA92CFBAAA751490	0x1ADE9885	System.UInt64	dual-hash verified; builtin type 14 descriptor (assets/builtin-table.tsv)
+0x1D4C63E264AD515D	0xC94FA866	System.Single	dual-hash verified; builtin type 15 descriptor (assets/builtin-table.tsv)
+0xDC44014277383409	0x17A68C63	System.Double	dual-hash verified; builtin type 16 descriptor (assets/builtin-table.tsv)
+0xEDEEB40548C44CC5	0x7EDC69DB	System.Boolean	dual-hash verified; builtin type 17 descriptor (assets/builtin-table.tsv)
+0x811A56830A6F19EA	0x6F1B8D45	System.Char	dual-hash verified; builtin type 18 descriptor (assets/builtin-table.tsv)
+0x18060C7E1CC0B293	0xA7204A6C	System.Void	dual-hash verified; builtin type 19 descriptor (assets/builtin-table.tsv)
+0x7F70541CEE5763AF	0xE4BF15E8	System.Array	dual-hash verified; builtin type 20 descriptor (assets/builtin-table.tsv)
+0x3EC01EF3C5BADBFA	0x14EE65AB	System.DateTime	dual-hash verified; builtin type 22 descriptor (assets/builtin-table.tsv)
+0xFB86A0CB48E4B33A	0x989C616D	System.TimeSpan	dual-hash verified; builtin type 23 descriptor (assets/builtin-table.tsv)
+0x53067264E0D1CB75	0x214796A4	System.Activator	dual-hash verified; builtin type 24 descriptor (assets/builtin-table.tsv)
+0x4F07E766380CDD56	0x2096CF91	System.Reflection.MethodInfo	dual-hash verified; builtin type 26 descriptor (assets/builtin-table.tsv)
+0x565809B0B153BE2C	0x5560E057	System.Reflection.FieldInfo	dual-hash verified; builtin type 27 descriptor (assets/builtin-table.tsv)
+0xDCC9BC41594EB2A1	0x39DB7912	System.Collections.BitArray	dual-hash verified; builtin type 31 descriptor (assets/builtin-table.tsv)
+0xFFD1795339FBED46	0x2BE3B1BF	System.Collections.DictionaryEntry	dual-hash verified; builtin type 33 descriptor (assets/builtin-table.tsv)
+0x2E3F55008E8EE673	0xC6F3823E	System.Collections.ArrayList	dual-hash verified; builtin type 34 descriptor (assets/builtin-table.tsv)
+0xF2458EDE77BEC034	0x54476194	System.EventArgs	dual-hash verified; builtin type 35 descriptor (assets/builtin-table.tsv)
+0xFA63B00D358FA695	0xAC53F693	System.Convert	dual-hash verified; builtin type 36 descriptor (assets/builtin-table.tsv)
+0xA294B8B95D01F1C7	0x103EF860	System.Random	dual-hash verified; builtin type 37 descriptor (assets/builtin-table.tsv)
+0x50B7F197B75DAEB5	0x4211659E	System.Attribute	dual-hash verified; builtin type 38 descriptor (assets/builtin-table.tsv)
+0x4DC70B4BE9E0ED8C	0x9832D8FC	System.FlagsAttribute	dual-hash verified; builtin type 39 descriptor (assets/builtin-table.tsv)
+0x6CC6FA4CA72271C3	0xA8FEBE2C	System.Diagnostics.DebuggerDisplayAttribute	dual-hash verified; builtin type 40 descriptor (assets/builtin-table.tsv)
+0xFDC228ED7E08D87D	0xDE7F6300	System.Enum	dual-hash verified; builtin type 41 descriptor (assets/builtin-table.tsv)
+0xEE240291D042B11D	0x0F8222C5	System.WeakReference	dual-hash verified; builtin type 44 descriptor (assets/builtin-table.tsv)
+0x2B07BC2AE960F40B	0x46E59347	System.GC	dual-hash verified; builtin type 45 descriptor (assets/builtin-table.tsv)
+0x88DC463ACF74984D	0x478E07D0	System.Threading.Tasks.Task	dual-hash verified; builtin type 46 descriptor (assets/builtin-table.tsv)
+0xFF76EDA2BEF88739	0xFFAA3A74	System.Threading.Tasks.Task`1	dual-hash verified; builtin type 47 descriptor (assets/builtin-table.tsv)
+0x181175AE8059AA21	0xA00AE351	System.Threading.CancellationToken	dual-hash verified; builtin type 59 descriptor (assets/builtin-table.tsv)
+0x5A9FA768CBEAAD74	0xAB0B2A86	System.Collections.Generic.KeyValuePair`2	dual-hash verified; builtin type 61 descriptor (assets/builtin-table.tsv)
+0xE8B388D3461253AD	0x35CB79DA	System.ValueTuple`1	dual-hash verified; builtin type 62 descriptor (assets/builtin-table.tsv)
+0x621EB4A4C7F8283D	0x48051E4D	System.ValueTuple`2	dual-hash verified; builtin type 63 descriptor (assets/builtin-table.tsv)
+0xE8A0CDAAB2C64783	0x52773331	System.ValueTuple`3	dual-hash verified; builtin type 64 descriptor (assets/builtin-table.tsv)
+0xF264DAB4820C490F	0x64B7D7B2	System.ValueTuple`4	dual-hash verified; builtin type 65 descriptor (assets/builtin-table.tsv)
+0x614BC2552DC580B7	0x74B677AF	System.ValueTuple`5	dual-hash verified; builtin type 66 descriptor (assets/builtin-table.tsv)
+0x6B64318942042526	0x7F0A8C5B	System.ValueTuple`6	dual-hash verified; builtin type 67 descriptor (assets/builtin-table.tsv)
+0x95039EF704490353	0x8950A0E7	System.ValueTuple`7	dual-hash verified; builtin type 68 descriptor (assets/builtin-table.tsv)
+0x9D3B7F3E25180243	0x9B93456C	System.ValueTuple`8	dual-hash verified; builtin type 69 descriptor (assets/builtin-table.tsv)
+0xF5506E7431D519DF	0x373F5BBF	System.Span`1	dual-hash verified; builtin type 70 descriptor (assets/builtin-table.tsv)
+0x2E40A835DF0C5017	0xBA36382F	System.Nullable`1	dual-hash verified; builtin type 72 descriptor (assets/builtin-table.tsv)
+0x49D9A789AE038939	0xBD682A19	System.Collections.Generic.Dictionary`2	dual-hash verified; builtin type 74 descriptor (assets/builtin-table.tsv)
+0xE53E06C52C980B84	0xB76D8278	System.Collections.Generic.Dictionary`2+Entry	dual-hash verified; builtin type 75 descriptor (assets/builtin-table.tsv)
+0x90B29C04160316B4	0x9B89108F	System.Collections.Generic.Dictionary`2+Enumerator	dual-hash verified; builtin type 76 descriptor (assets/builtin-table.tsv)
+0x24783605FF2AF833	0xB0C3600E	System.Collections.Generic.Dictionary`2+KeyCollection	dual-hash verified; builtin type 77 descriptor (assets/builtin-table.tsv)
+0x33428581BC4A3B11	0x0CCA0070	System.Collections.Generic.Dictionary`2+KeyCollection+Enumerator	dual-hash verified; builtin type 78 descriptor (assets/builtin-table.tsv)
+0xFD005B487DEC420A	0xE458D83F	System.Collections.Generic.Dictionary`2+ValueCollection	dual-hash verified; builtin type 79 descriptor (assets/builtin-table.tsv)
+0x4A93069E9BBD5242	0x884A835A	System.Collections.Generic.Dictionary`2+ValueCollection+Enumerator	dual-hash verified; builtin type 80 descriptor (assets/builtin-table.tsv)
+0x3D98D70B7DDF6A88	0xD837D23A	System.IDisposable	dual-hash verified; builtin type 81 descriptor (assets/builtin-table.tsv)
+0x474175DD09BBC11A	0x5E55DFFA	System.IComparable	dual-hash verified; builtin type 82 descriptor (assets/builtin-table.tsv)
+0x936833C521FEFEAF	0x2F091095	System.Collections.IEnumerable	dual-hash verified; builtin type 83 descriptor (assets/builtin-table.tsv)
+0x525316AE5867882E	0xA7DC029C	System.Collections.IEnumerator	dual-hash verified; builtin type 84 descriptor (assets/builtin-table.tsv)
+0xF6178006C7DDD4A1	0x5F12DD8E	System.Collections.IComparer	dual-hash verified; builtin type 85 descriptor (assets/builtin-table.tsv)
+0x5909B0FEB6CFAE6F	0x64398993	System.Collections.IEqualityComparer	dual-hash verified; builtin type 86 descriptor (assets/builtin-table.tsv)
+0x6C04E038280F6113	0xC2DCD17A	System.Collections.ICollection	dual-hash verified; builtin type 87 descriptor (assets/builtin-table.tsv)
+0x36F51182CEC6A0DD	0x3A6CF10C	System.Collections.IDictionary	dual-hash verified; builtin type 88 descriptor (assets/builtin-table.tsv)
+0x93649723D3C04E2C	0x6E45D8A3	System.Collections.IDictionaryEnumerator	dual-hash verified; builtin type 89 descriptor (assets/builtin-table.tsv)
+0xC57D0C434FAB0FC6	0x7EB19F8C	System.Collections.IList	dual-hash verified; builtin type 90 descriptor (assets/builtin-table.tsv)
+0xB35A984C5EADC9E2	0x3560E5FF	System.Collections.Generic.IEnumerable`1	dual-hash verified; builtin type 91 descriptor (assets/builtin-table.tsv)
+0x2A268FBE21688C1D	0x9A94BA4C	System.Collections.Generic.IEnumerator`1	dual-hash verified; builtin type 92 descriptor (assets/builtin-table.tsv)
+0xAA20814BBBA83BBD	0xD7682DE6	System.Collections.Generic.ICollection`1	dual-hash verified; builtin type 93 descriptor (assets/builtin-table.tsv)
+0x7C8AD469B503AD05	0x3C33AF5A	System.Collections.Generic.IList`1	dual-hash verified; builtin type 94 descriptor (assets/builtin-table.tsv)
+0x6C8AF123542FCD44	0x754D69A3	System.Collections.Generic.IReadOnlyCollection`1	dual-hash verified; builtin type 95 descriptor (assets/builtin-table.tsv)
+0x777B0C3A08BC166E	0xBF03703D	System.Collections.Generic.IReadOnlyList`1	dual-hash verified; builtin type 96 descriptor (assets/builtin-table.tsv)
+0xB63C6CD27A875BB2	0x61C6D605	System.Collections.Generic.IDictionary`2	dual-hash verified; builtin type 97 descriptor (assets/builtin-table.tsv)
+0x396F5C76396E05E9	0x3D803FFC	System.Collections.Generic.IReadOnlyDictionary`2	dual-hash verified; builtin type 98 descriptor (assets/builtin-table.tsv)
+0x2E066BA180B57E05	0xAEC033EE	System.StringSplitOptions	dual-hash verified; builtin type 99 descriptor (assets/builtin-table.tsv)
+0xAF6EAD7E690174D7	0xB6EE1733	System.DayOfWeek	dual-hash verified; builtin type 101 descriptor (assets/builtin-table.tsv)
+0x70BD089B0747EA85	0x0D08E906	System.Reflection.MethodBase	dual-hash verified; builtin type 25 descriptor (assets/builtin-table.tsv); name from the .NET 8 reflection dictionary
+0x5776423EE3BBB0DF	0xE6432DA2	System.Reflection.EventInfo	dual-hash verified; builtin type 28 descriptor (assets/builtin-table.tsv); name from the .NET 8 reflection dictionary
+0x26CE2AFA679AF419	0xFB57FA49	System.Reflection.PropertyInfo	dual-hash verified; builtin type 29 descriptor (assets/builtin-table.tsv); name from the .NET 8 reflection dictionary
+0xB8FCF497C5E55CE0	0x0310F4E8	System.Reflection.ParameterInfo	dual-hash verified; builtin type 30 descriptor (assets/builtin-table.tsv); name from the .NET 8 reflection dictionary
+0x74C5C79BED7216AB	0x19935804	System.Collections.Comparer	dual-hash verified; builtin type 32 descriptor (assets/builtin-table.tsv); name from the .NET 8 reflection dictionary
+0xCC04DAA51F164A2D	0x720BA976	System.Threading.Tasks.ValueTask`1	dual-hash verified; builtin type 48 descriptor (assets/builtin-table.tsv); name from the .NET 8 reflection dictionary
+0xB8DBA0B06F004CF0	0xB512AFF4	System.Runtime.CompilerServices.IAsyncStateMachine	dual-hash verified; builtin type 49 descriptor (assets/builtin-table.tsv); name from the .NET 8 reflection dictionary
+0xD4C84FD803D31C93	0x9B0CCC9C	System.Runtime.CompilerServices.AsyncTaskMethodBuilder`1	dual-hash verified; builtin type 50 descriptor (assets/builtin-table.tsv); name from the .NET 8 reflection dictionary
+0x4566F332F16EA1AC	0x0B3211F7	System.Runtime.CompilerServices.AsyncValueTaskMethodBuilder`1	dual-hash verified; builtin type 51 descriptor (assets/builtin-table.tsv); name from the .NET 8 reflection dictionary
+0x1963B9992EEE0495	0x040AED03	System.Runtime.CompilerServices.TaskAwaiter`1	dual-hash verified; builtin type 52 descriptor (assets/builtin-table.tsv); name from the .NET 8 reflection dictionary
+0xBACD7C6796770B30	0x5867285D	System.Runtime.CompilerServices.ConfiguredTaskAwaitable`1	dual-hash verified; builtin type 53 descriptor (assets/builtin-table.tsv); name from the .NET 8 reflection dictionary
+0x530D2FCF78E579B0	0x0A5C5089	System.Runtime.CompilerServices.ConfiguredTaskAwaitable`1+ConfiguredTaskAwaiter	dual-hash verified; builtin type 54 descriptor (assets/builtin-table.tsv); name from the .NET 8 reflection dictionary
+0xD479F0FCC8B5B8BD	0x046F4806	System.Runtime.CompilerServices.ValueTaskAwaiter`1	dual-hash verified; builtin type 55 descriptor (assets/builtin-table.tsv); name from the .NET 8 reflection dictionary
+0xEA422B317BEC2ED2	0x067E05AB	System.Runtime.CompilerServices.ConfiguredValueTaskAwaitable`1	dual-hash verified; builtin type 57 descriptor (assets/builtin-table.tsv); name from the .NET 8 reflection dictionary
+0x64CA15E1D59527DB	0xB64D44B4	System.Threading.Tasks.TaskCompletionSource`1	dual-hash verified; builtin type 58 descriptor (assets/builtin-table.tsv); name from the .NET 8 reflection dictionary
+0x26D5E27B27689E04	0x9A14255D	System.Threading.CancellationTokenSource	dual-hash verified; builtin type 60 descriptor (assets/builtin-table.tsv); name from the .NET 8 reflection dictionary

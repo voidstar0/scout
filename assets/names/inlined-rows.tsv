@@ -1,0 +1,3 @@
+# kind	key	name	tier	evidence
+inlined-setter	0x07B28667DC773562+0x10	SetSubstage	D	The five repeated blocks report the hash of "substage" to native 0xE16D7CEF323886E4 and write the new value at Stage +0x10.
+inlined-subscription	0x07B28667DC773562#0x08D17348:0x3B06B6	BuildSubscription	R	Stage.Enter and Stage.Exit build matching event registration records around a type-based lookup and pass them to the subscription service.

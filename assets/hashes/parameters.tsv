@@ -1,0 +1,25 @@
+# Exact JOAAT	parameter spelling
+0A8D8D5A	tuningSchema
+0AC8A0CE	param
+131D516D	parentNetworkInputParams
+13C8AC54	scriptPayload
+20C4899C	childNetworkOutputParams
+2FE239A2	parentNetworkOutputParams
+34D90761	ped
+34E24CA5	ragdollLod
+395039A9	entity
+47E85577	deltaTime
+56B9106C	context
+5787CD2C	evaluationState
+5D554CC3	exitPointName
+6C491052	skeleton
+70ED6410	obj
+7B456F5D	transitionName
+7E0AD335	evtContext
+94AE32E2	networkId
+963AD5A5	frame
+A012A040	childNetworkInputParams
+C9D32C24	evt
+DA14448F	outputContext
+DD245B9C	vehicle
+E61DC582	move
