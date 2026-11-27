@@ -107,3 +107,8 @@ Optional environment variables enable extra tests against local game files:
 | `src/source/` | Class-structured `--source` reconstruction, AST parser/printer, and type solver |
 | `src/compile/` | Roslyn driver, pure-Rust ECMA-335 PE/CLI reader, layout engine, CIL lowerer, v0x6F encoder, verifier & interpreter VM |
 | `src/rpf/` | PE image reader and RPF9 archive decryption/extraction |
+| `assets/hashes/` | Embedded verified hash catalogs (132,861 types, 745 programs, 1,823 methods, 248 fields, 24 parameters, 1,709 UI properties) |
+
+## Credits
+
+- anonymous contributor who sent over their natives catalog

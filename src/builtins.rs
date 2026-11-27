@@ -17,7 +17,6 @@ use crate::rpf::pe::PeImage;
 use crate::symbols::{Symbols, BUILTIN_TYPE_BASE};
 
 const TABLE: &str = include_str!("../assets/builtin-table.tsv");
-const METHOD_NAMES: &str = include_str!("../assets/builtin-method-names.tsv");
 
 #[derive(Debug, Default)]
 pub struct BuiltinTable {
@@ -30,8 +29,7 @@ pub struct BuiltinTable {
     /// ((builtin index, method index), slots popped and pushed by opcode `08A`).
     pub methods: Vec<((u64, u64), Signature)>,
     /// ((builtin index, method index), .NET method name) for every method whose registered
-    /// name hash equals the case-sensitive JOAAT of a dictionary name
-    /// (`assets/builtin-method-names.tsv`); the hash is recomputed here, never trusted.
+    /// name hash equals the case-sensitive JOAAT of a verified method name (`assets/hashes/methods.tsv`).
     pub method_names: Vec<((u64, u64), &'static str)>,
 }
 
@@ -43,15 +41,6 @@ pub fn table() -> &'static BuiltinTable {
 
 fn parse(text: &str) -> Option<BuiltinTable> {
     let mut table = BuiltinTable::default();
-    let names: std::collections::HashMap<u32, &'static str> = METHOD_NAMES
-        .lines()
-        .filter(|line| !line.starts_with('#') && !line.is_empty())
-        .filter_map(|line| {
-            let (hash, name) = line.split_once('\t')?;
-            let hash = u32::from_str_radix(hash, 16).ok()?;
-            (crate::names::joaat_exact(name.as_bytes()) == hash).then_some((hash, name))
-        })
-        .collect();
     for line in text.lines().filter(|line| !line.starts_with('#') && !line.is_empty()) {
         let columns: Vec<&str> = line.split('\t').collect();
         let hex = |i: usize| u64::from_str_radix(columns.get(i)?, 16).ok();
@@ -70,7 +59,7 @@ fn parse(text: &str) -> Option<BuiltinTable> {
             }
             "method" => {
                 table.methods.push(((dec(1)?, dec(2)?), Signature { arguments: dec(3)?, returns: dec(4)? }));
-                if let Some(name) = hex(5).and_then(|hash| names.get(&(hash as u32))) {
+                if let Some(name) = hex(5).and_then(|hash| crate::names::method_name(hash as u32)) {
                     table.method_names.push(((dec(1)?, dec(2)?), name));
                 }
             }
@@ -187,13 +176,12 @@ mod tests {
         // This record was unnamed before the supplied catalog.
         assert_eq!(name((71, 36)), Some("AwaitInternal"));
         assert_eq!(table.method_names.len(), 611);
-        assert!(table.method_names.len() > 550);
-        // Every asset row must verify; a row whose hash does not match its name is rejected.
-        let rows = METHOD_NAMES.lines().filter(|line| !line.starts_with('#') && !line.is_empty());
-        for row in rows {
-            let (hash, name) = row.split_once('\t').unwrap();
-            assert_eq!(format!("{:08X}", crate::names::joaat_exact(name.as_bytes())), hash, "{row}");
-        }
+        // Every builtin type in `builtin-table.tsv` now resolves to a verified .NET name.
+        assert!(
+            table.types.iter().all(|(_, info)| !info.name.starts_with("type_")),
+            "expected all {} builtin types to resolve",
+            table.types.len()
+        );
         // The hash is case-sensitive: the engine's normalized JOAAT gives a different value.
         assert_ne!(crate::names::joaat(b"ToString"), crate::names::joaat_exact(b"ToString"));
         let mut symbols = Symbols::default();

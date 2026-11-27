@@ -45,18 +45,24 @@ pub fn joaat_seeded(text: &[u8], seed: u32) -> u32 {
     hash.wrapping_add(hash << 15)
 }
 
-const PROGRAM_NAMES: &str = include_str!("../assets/names/verified-programs.tsv");
-const PARAMETER_NAMES: &str = include_str!("../assets/names/verified-parameters.tsv");
-const UI_PROPERTY_NAMES: &str = include_str!("../assets/names/verified-ui-properties.tsv");
-const METHOD_CONSTANTS: &str = include_str!("../assets/names/verified-method-constants.tsv");
-const FIELD_CONSTANTS: &str = include_str!("../assets/names/verified-field-constants.tsv");
+const PROGRAM_NAMES: &str = include_str!("../assets/hashes/programs.tsv");
+const PARAMETER_NAMES: &str = include_str!("../assets/hashes/parameters.tsv");
+const UI_PROPERTY_NAMES: &str = include_str!("../assets/hashes/ui-properties.tsv");
+const METHOD_NAMES: &str = include_str!("../assets/hashes/methods.tsv");
+const FIELD_NAMES: &str = include_str!("../assets/hashes/fields.tsv");
 
 static PROGRAMS: LazyLock<HashMap<u32, &str>> =
     LazyLock::new(|| PROGRAM_NAMES.lines().filter_map(|line| checked_row(line, joaat)).collect());
 
+static METHODS: LazyLock<HashMap<u32, &str>> =
+    LazyLock::new(|| METHOD_NAMES.lines().filter_map(|line| checked_row(line, joaat_exact)).collect());
+
 fn checked_row(line: &str, hash_of: fn(&[u8]) -> u32) -> Option<(u32, &str)> {
+    if line.is_empty() || line.starts_with('#') {
+        return None;
+    }
     let (digits, spelling) = line.split_once('\t')?;
-    let hash = u32::from_str_radix(digits, 16).ok()?;
+    let hash = u32::from_str_radix(digits.trim_start_matches("0x").trim_start_matches("0X"), 16).ok()?;
     (!spelling.is_empty() && hash_of(spelling.as_bytes()) == hash).then_some((hash, spelling))
 }
 
@@ -68,28 +74,27 @@ pub(crate) fn program_names() -> impl Iterator<Item = (u32, &'static str)> {
     PROGRAMS.iter().map(|(&hash, &name)| (hash, name))
 }
 
+/// Verified .NET / builtin method name matching an exact-JOAAT `hash`.
+pub fn method_name(hash: u32) -> Option<&'static str> {
+    METHODS.get(&hash).copied()
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum HashVariant {
     Exact,
+    #[allow(dead_code)]
     Normalized,
 }
 
-fn constant_rows(text: &str) -> impl Iterator<Item = (u32, (&str, HashVariant))> {
-    text.lines().filter_map(|line| {
-        let (variant, row) = line.split_once('\t')?;
-        let (variant, hash_of): (_, fn(&[u8]) -> u32) = match variant {
-            "exact" => (HashVariant::Exact, joaat_exact),
-            "normalized" => (HashVariant::Normalized, joaat),
-            _ => return None,
-        };
-        let (hash, spelling) = checked_row(row, hash_of)?;
-        Some((hash, (spelling, variant)))
-    })
+fn exact_rows(text: &str) -> impl Iterator<Item = (u32, (&str, HashVariant))> {
+    text.lines()
+        .filter_map(|line| checked_row(line, joaat_exact))
+        .map(|(hash, spelling)| (hash, (spelling, HashVariant::Exact)))
 }
 
 static CONSTANTS: LazyLock<HashMap<u32, Option<(&str, HashVariant)>>> = LazyLock::new(|| {
     let mut names = HashMap::new();
-    for (hash, entry) in [PARAMETER_NAMES, UI_PROPERTY_NAMES, METHOD_CONSTANTS].into_iter().flat_map(constant_rows) {
+    for (hash, entry) in [PARAMETER_NAMES, UI_PROPERTY_NAMES, METHOD_NAMES].into_iter().flat_map(exact_rows) {
         names
             .entry(hash)
             .and_modify(|known| {
@@ -108,11 +113,12 @@ pub(crate) fn catalog_constant(hash: u32) -> Option<(&'static str, HashVariant)>
 }
 
 static FIELDS: LazyLock<HashMap<u64, &'static str>> = LazyLock::new(|| {
-    FIELD_CONSTANTS
+    FIELD_NAMES
         .lines()
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
         .filter_map(|line| {
             let (digits, spelling) = line.split_once('\t')?;
-            let hash = u64::from_str_radix(digits, 16).ok()?;
+            let hash = u64::from_str_radix(digits.trim_start_matches("0x").trim_start_matches("0X"), 16).ok()?;
             (crate::type_names::murmur64(spelling.as_bytes()) == hash).then_some((hash, spelling))
         })
         .collect()
@@ -185,22 +191,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn catalog_rows_recheck_the_declared_hash_variant() {
+    fn catalog_rows_recheck_every_supplied_hash() {
         let rows = |text: &str| text.lines().filter(|line| !line.is_empty() && !line.starts_with('#')).count();
         assert_eq!(PROGRAMS.len(), rows(PROGRAM_NAMES));
-        assert_eq!(constant_rows(PARAMETER_NAMES).count(), rows(PARAMETER_NAMES));
-        assert_eq!(constant_rows(UI_PROPERTY_NAMES).count(), rows(UI_PROPERTY_NAMES));
-        assert_eq!(constant_rows(METHOD_CONSTANTS).count(), rows(METHOD_CONSTANTS));
-        assert_eq!(FIELDS.len(), rows(FIELD_CONSTANTS));
+        assert_eq!(PROGRAMS.len(), 745);
+        assert_eq!(exact_rows(PARAMETER_NAMES).count(), rows(PARAMETER_NAMES));
+        assert_eq!(rows(PARAMETER_NAMES), 24);
+        assert_eq!(exact_rows(UI_PROPERTY_NAMES).count(), rows(UI_PROPERTY_NAMES));
+        assert_eq!(rows(UI_PROPERTY_NAMES), 1_709);
+        assert_eq!(METHODS.len(), rows(METHOD_NAMES));
+        assert_eq!(METHODS.len(), 1_823);
+        assert_eq!(FIELDS.len(), rows(FIELD_NAMES));
+        assert_eq!(FIELDS.len(), 248);
+        assert!(CONSTANTS.values().all(Option::is_some), "unexpected 32-bit hash collision across constant catalogs");
         assert_eq!(field_constant(0xEC71_135E_530E_622F), Some("AmbientObjectiveId"));
         assert_eq!(field_constant(0x530E_622F), None);
         assert_eq!(program_name(0x9571_600D), Some("CompoundFinalChapterCarWash"));
         assert_eq!(program_name(0), None);
+        assert_eq!(method_name(joaat_exact(b".ctor")), Some(".ctor"));
         let name = b"AddIconVisible";
         assert_eq!(catalog_constant(joaat_exact(name)), Some(("AddIconVisible", HashVariant::Exact)));
-        assert!(constant_rows("normalized\t724AAA9F\tAddIconVisible").next().is_none());
-        let normalized = format!("normalized\t{:08X}\tAddIconVisible", joaat(name));
-        assert_eq!(constant_rows(&normalized).next(), Some((joaat(name), ("AddIconVisible", HashVariant::Normalized))));
+        assert!(checked_row("724AAA9F\tAddIconVisible", joaat).is_none());
+        assert_eq!(checked_row("724AAA9F\tAddIconVisible", joaat_exact), Some((0x724A_AA9F, "AddIconVisible")));
     }
 
     #[test]

@@ -9,18 +9,18 @@ use std::sync::LazyLock;
 
 const TABLE: &str = include_str!("../assets/type-names.tsv");
 
-const SCRIPT_TABLE: &[u8] = include_bytes!("../assets/names/verified-types.tsv.gz");
+const SCRIPT_TABLE: &[u8] = include_bytes!("../assets/hashes/types.txt.gz");
 type Identity = (u64, u32);
 
-static NAMES: LazyLock<HashMap<Identity, &'static str>> = LazyLock::new(|| parse(TABLE));
-static SCRIPT_NAMES: LazyLock<HashMap<Identity, &'static str>> = LazyLock::new(|| parse(&SCRIPT_TEXT));
+static NAMES: LazyLock<HashMap<Identity, &'static str>> = LazyLock::new(|| parse_tsv(TABLE));
+static SCRIPT_NAMES: LazyLock<HashMap<Identity, &'static str>> = LazyLock::new(|| parse_spellings(&SCRIPT_TEXT));
 static SCRIPT_TEXT: LazyLock<String> = LazyLock::new(|| {
     let mut text = String::new();
     flate2::read::GzDecoder::new(SCRIPT_TABLE).read_to_string(&mut text).expect("embedded script type table");
     text
 });
 
-fn parse(text: &str) -> HashMap<Identity, &str> {
+fn parse_tsv(text: &str) -> HashMap<Identity, &str> {
     text.lines()
         .filter(|line| !line.starts_with('#'))
         .filter_map(|line| {
@@ -31,6 +31,13 @@ fn parse(text: &str) -> HashMap<Identity, &str> {
             (murmur64(name.as_bytes()) == hash64 && crate::names::joaat(name.as_bytes()) == hash32)
                 .then_some(((hash64, hash32), name))
         })
+        .collect()
+}
+
+fn parse_spellings(text: &str) -> HashMap<Identity, &str> {
+    text.lines()
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .map(|name| ((murmur64(name.as_bytes()), crate::names::joaat(name.as_bytes())), name))
         .collect()
 }
 
@@ -113,12 +120,14 @@ mod tests {
     #[test]
     fn corpus_table_rechecks_every_row_and_rejects_a_single_hash_match() {
         let rows = SCRIPT_TEXT.lines().filter(|line| !line.starts_with('#') && !line.is_empty()).count();
-        assert_eq!(rows, 121_590);
+        assert_eq!(rows, 132_861);
         assert_eq!(SCRIPT_NAMES.len(), rows);
         let name = "RSGS.Story000.CompoundFinalChapterCarWash.CarWash";
         assert_eq!(lookup(0x01B04268E11CB637, 0xA07754DA), Some(name));
         assert_eq!(lookup(0x01B04268E11CB637, 0xA07754DB), None);
-        assert!(parse("01B04268E11CB637\tA07754DA\tWrongName").is_empty());
+        assert_eq!(lookup(0x51326B9D06A77875, 0xEDFAA2A5), Some("System.Rage"));
+        assert_eq!(lookup(0x15BDFDDE317C24D7, 0xB2FC53AF), Some("System.Reflection.BindingFlags"));
+        assert!(parse_tsv("01B04268E11CB637\tA07754DA\tWrongName").is_empty());
     }
 
     #[test]
