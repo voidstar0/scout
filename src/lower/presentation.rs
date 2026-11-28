@@ -544,22 +544,35 @@ pub(crate) fn recover(mut lines: Vec<String>, context: &Context, definitions: &m
             }
         }
     }
-    drop(lexed);
     let mut pass = Pass { context, definitions, returns_value, values, arrays };
-    for line in &mut lines {
+    let mut edited_lines: Vec<(usize, String)> = Vec::new();
+    for (idx, (line, initial_lexed)) in lines.iter().zip(lexed).enumerate() {
+        let mut owned: Option<String> = None;
         for step in 0..2 {
             // Each edit removes the scaffolding it matched, so the loop terminates; the bound
             // only protects against an unforeseen self-reproducing rewrite.
             for _ in 0..256 {
-                let Some(lexed) = Lexed::new(line) else { break };
-                let edits = if step == 0 { pass.constant_edit(&lexed) } else { pass.wrapper_edit(&lexed) };
+                let edits = if let Some(ref text) = owned {
+                    let Some(lex) = Lexed::new(text) else { break };
+                    if step == 0 { pass.constant_edit(&lex) } else { pass.wrapper_edit(&lex) }
+                } else {
+                    let Some(lex) = initial_lexed.as_ref() else { break };
+                    if step == 0 { pass.constant_edit(lex) } else { pass.wrapper_edit(lex) }
+                };
                 let Some(mut edits) = edits else { break };
+                let text = owned.get_or_insert_with(|| line.clone());
                 edits.sort_by_key(|(range, _)| std::cmp::Reverse(range.start));
-                for (range, text) in edits {
-                    line.replace_range(range, &text);
+                for (range, repl) in edits {
+                    text.replace_range(range, &repl);
                 }
             }
         }
+        if let Some(text) = owned {
+            edited_lines.push((idx, text));
+        }
+    }
+    for (idx, text) in edited_lines {
+        lines[idx] = text;
     }
     lines
 }
@@ -1868,6 +1881,12 @@ impl Emitter<'_> {
     /// not verified stays numeric.
     fn builtin_names(&self) -> HashMap<(u64, u64), BuiltinName> {
         let symbols = self.context.symbols;
+        let mut overload_counts: HashMap<(u64, &str, u64), usize> = HashMap::new();
+        for (&(b, m), &name) in &symbols.builtin_method_names {
+            if let Some(sig) = symbols.builtins.get(&(b, m)) {
+                *overload_counts.entry((b, name, sig.arguments)).or_default() += 1;
+            }
+        }
         let mut names = HashMap::new();
         for (&(builtin, method), signature) in &symbols.builtins {
             let type_name = self
@@ -1886,15 +1905,7 @@ impl Emitter<'_> {
                 Some(name) => {
                     let base = if name == ".ctor" { "Ctor".to_owned() } else { identifier(name) };
                     // Overloads that a wrapper signature cannot tell apart keep their index.
-                    let overloads = symbols
-                        .builtin_method_names
-                        .iter()
-                        .filter(|(&(b, m), other)| {
-                            b == builtin
-                                && **other == name
-                                && symbols.builtins.get(&(b, m)).is_some_and(|s| s.arguments == signature.arguments)
-                        })
-                        .count();
+                    let overloads = overload_counts.get(&(builtin, name, signature.arguments)).copied().unwrap_or(0);
                     if overloads > 1 {
                         format!("{}_{method}", base.trim_start_matches('@'))
                     } else {

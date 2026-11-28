@@ -527,11 +527,26 @@ struct Emit {
     temporaries: usize,
 }
 
+struct FastCheck {
+    array_escape: bool,
+    /// Variable IDs read; `usize::MAX` sentinel represents a direct `"stack"` token error.
+    read_ids: Vec<usize>,
+    mutated_cell_err: bool,
+    mutated_ids: Vec<usize>,
+}
+
+struct CachedCall<'a> {
+    site: CallSite<'a>,
+    uses: Option<std::sync::Arc<Vec<Use>>>,
+}
+
 struct Model<'a> {
     lines: &'a [String],
     declaration: usize,
     /// Cell index -> (alias name, declaration line).
     aliases: BTreeMap<i64, (String, usize)>,
+    /// Alias declaration line -> cell index (for O(1) lookup in step).
+    alias_line_cell: HashMap<usize, i64>,
     /// Variables that can hold a stack address at all: cell aliases and every target of an
     /// assignment whose value is a name, an address expression or a load.
     ids: HashMap<String, usize>,
@@ -547,8 +562,14 @@ struct Model<'a> {
     /// The array is a private frame array renamed by `frame_sroa`: sub-cell stores keep their
     /// field form and reference stores keep their barrier call on a one-cell copy.
     frame: bool,
-    /// Every identifier of the function, to keep introduced temporaries fresh.
-    names: HashSet<String>,
+    /// Every identifier of the function, lazily collected only when introducing temporaries.
+    names: std::cell::OnceCell<HashSet<String>>,
+    /// Per-line cached parsed call site and Mod/Ref summary.
+    call_cache: Vec<std::cell::OnceCell<Option<CachedCall<'a>>>>,
+    /// Per-line cached FastCheck for unmodified whole lines (no `load_`/`bytes_equal`).
+    line_check_cache: Vec<std::cell::OnceCell<FastCheck>>,
+    /// Per-line cached FastCheck for unmodified assignment RHS (no `load_`/`bytes_equal`).
+    rhs_check_cache: Vec<std::cell::OnceCell<FastCheck>>,
     /// Natives whose output pointers have an executable-proven bounded, nonescaping Mod/Ref summary.
     effects: &'a [NativeOutputEffect],
     /// Summaries of script callees; without them every script call is an unknown consumer.
@@ -621,14 +642,25 @@ impl<'a> Model<'a> {
             if !line.is_ascii() || line.contains("=>") || line.contains("@\"") || line.contains("$\"") {
                 return Err("unsupported text");
             }
-            let spans = tokens(line);
-            if spans.iter().any(|r| &line[r.clone()] == "sp" && !member(line, r)) {
-                return Err("dynamic stack pointer");
-            }
-            if spans.iter().any(|r| matches!(&line[r.clone()], "delegate" | "unsafe" | "fixed" | "stackalloc")) {
-                return Err("unsupported text");
-            }
-            let has_goto = spans.iter().any(|r| &line[r.clone()] == "goto");
+            let check_goto = text.starts_with("if (") || text.starts_with("case ") || text.starts_with("default:");
+            let need_tokens = line.contains("sp")
+                || line.contains("delegate")
+                || line.contains("unsafe")
+                || line.contains("fixed")
+                || line.contains("stackalloc")
+                || (check_goto && line.contains("goto"));
+            let has_goto = if need_tokens {
+                let spans = tokens(line);
+                if spans.iter().any(|r| &line[r.clone()] == "sp" && !member(line, r)) {
+                    return Err("dynamic stack pointer");
+                }
+                if spans.iter().any(|r| matches!(&line[r.clone()], "delegate" | "unsafe" | "fixed" | "stackalloc")) {
+                    return Err("unsupported text");
+                }
+                check_goto && spans.iter().any(|r| &line[r.clone()] == "goto")
+            } else {
+                false
+            };
             if structured(text, has_goto) || text.starts_with('(') || text.starts_with("var (") {
                 return Err("structured control flow");
             }
@@ -680,21 +712,45 @@ impl<'a> Model<'a> {
             ids.insert(name, ids.len());
         }
         let mut declared: HashSet<&str> = HashSet::new();
+        let mut declared_names: HashSet<String> = summary.unwrap_or_default().iter().cloned().collect();
+        let mut temporaries: HashMap<i64, i64> = HashMap::new();
         for line in lines {
-            let Some((kind, target, value)) = assignment(line.trim()) else { continue };
-            if arrays.contains_key(target) {
-                // The aliases stay bound to the array object created by the one declaration.
-                if kind != Some("VmValue[]") || !declared.insert(target) {
-                    return Err("frame array reassigned");
+            let text = line.trim();
+            if let Some((kind, target, value)) = assignment(text) {
+                if kind.is_some() {
+                    declared_names.insert(target.to_owned());
                 }
-                continue;
-            }
-            let capable = identifier(value)
-                || value.starts_with("Vm.Address(")
-                || value.starts_with("byte_offset(")
-                || value.starts_with("load_");
-            if capable && target != "_" && !ids.contains_key(target) {
-                ids.insert(target.to_owned(), ids.len());
+                if arrays.contains_key(target) {
+                    // The aliases stay bound to the array object created by the one declaration.
+                    if kind != Some("VmValue[]") || !declared.insert(target) {
+                        return Err("frame array reassigned");
+                    }
+                    continue;
+                }
+                let capable = identifier(value)
+                    || value.starts_with("Vm.Address(")
+                    || value.starts_with("byte_offset(")
+                    || value.starts_with("load_");
+                if capable && target != "_" && !ids.contains_key(target) {
+                    ids.insert(target.to_owned(), ids.len());
+                }
+            } else if let Some(rest) = text.strip_prefix("ref VmValue ") {
+                declared_names.extend(rest.split_once(" = ").map(|(name, _)| name.to_owned()));
+            } else if text.starts_with("public static ") {
+                // The signature: every `VmValue name` or view-typed `Type name` parameter.
+                if let Some((_, list)) = text.strip_suffix(')').and_then(|head| head.split_once('(')) {
+                    declared_names
+                        .extend(list.split(", ").filter_map(|p| p.rsplit_once(' ')).map(|(_, n)| n.to_owned()));
+                }
+            } else if text.starts_with("Array.Clear(") {
+                if let Some(["stack", cell, count]) = statement_call(text, "Array.Clear").as_deref() {
+                    if let (Some(cell), Some(count)) =
+                        (integer(cell), integer(count).filter(|n| (1..=4096).contains(n)))
+                    {
+                        let known = temporaries.entry(cell).or_insert(count);
+                        *known = (*known).max(count);
+                    }
+                }
             }
         }
         let mut parameters = Vec::new();
@@ -714,36 +770,14 @@ impl<'a> Model<'a> {
         }
         let escape = ids.len();
         let frame_ids = frame_sroa.values().copied().collect();
-        let names = lines.iter().flat_map(|line| tokens(line).into_iter().map(|r| line[r].to_owned())).collect();
+        let alias_line_cell: HashMap<usize, i64> = aliases.iter().map(|(&cell, (_, line))| (*line, cell)).collect();
         let record = std::cell::RefCell::new(vec![Recorded::default(); parameters.len()]);
-        let mut declared_names: HashSet<String> = summary.unwrap_or_default().iter().cloned().collect();
-        for line in lines {
-            let text = line.trim();
-            if let Some((Some(_), target, _)) = assignment(text) {
-                declared_names.insert(target.to_owned());
-            } else if let Some(rest) = text.strip_prefix("ref VmValue ") {
-                declared_names.extend(rest.split_once(" = ").map(|(name, _)| name.to_owned()));
-            } else if text.starts_with("public static ") {
-                // The signature: every `VmValue name` or view-typed `Type name` parameter.
-                if let Some((_, list)) = text.strip_suffix(')').and_then(|head| head.split_once('(')) {
-                    declared_names
-                        .extend(list.split(", ").filter_map(|p| p.rsplit_once(' ')).map(|(_, n)| n.to_owned()));
-                }
-            }
-        }
-        let mut temporaries: HashMap<i64, i64> = HashMap::new();
-        for line in lines {
-            if let Some(["stack", cell, count]) = statement_call(line.trim(), "Array.Clear").as_deref() {
-                if let (Some(cell), Some(count)) = (integer(cell), integer(count).filter(|n| (1..=4096).contains(n))) {
-                    let known = temporaries.entry(cell).or_insert(count);
-                    *known = (*known).max(count);
-                }
-            }
-        }
+        let nlines = lines.len();
         Ok(Some(Self {
             lines,
             declaration: declarations.first().copied().unwrap_or(usize::MAX),
             aliases,
+            alias_line_cell,
             ids,
             cells,
             arrays,
@@ -751,7 +785,10 @@ impl<'a> Model<'a> {
             frame_ids,
             escape,
             frame,
-            names,
+            names: std::cell::OnceCell::new(),
+            call_cache: (0..nlines).map(|_| std::cell::OnceCell::new()).collect(),
+            line_check_cache: (0..nlines).map(|_| std::cell::OnceCell::new()).collect(),
+            rhs_check_cache: (0..nlines).map(|_| std::cell::OnceCell::new()).collect(),
             effects,
             callees,
             declared: declared_names,
@@ -859,8 +896,17 @@ impl<'a> Model<'a> {
     }
 
     /// Replace every typed load through a stack address by a read of the named cell.
-    fn rewrite_loads(&self, text: &str, state: &State, emit: &mut Option<&mut Emit>) -> Result<String, &'static str> {
-        let mut text = self.rewrite_compares(text, state)?;
+    fn rewrite_loads<'b>(
+        &self,
+        text: &'b str,
+        state: &State,
+        emit: &mut Option<&mut Emit>,
+    ) -> Result<std::borrow::Cow<'b, str>, &'static str> {
+        let compared = self.rewrite_compares(text, state)?;
+        if !compared.contains("load_") {
+            return Ok(compared);
+        }
+        let mut text = compared.into_owned();
         let sites: Vec<Range<usize>> = tokens(&text)
             .into_iter()
             .filter(|r| text[r.clone()].starts_with("load_") && text[r.end..].starts_with('(') && !member(&text, r))
@@ -895,7 +941,7 @@ impl<'a> Model<'a> {
             }
             text.replace_range(site.start..end, &replacement);
         }
-        Ok(text)
+        Ok(std::borrow::Cow::Owned(text))
     }
 
     /// `Vm.Address(new VmValues(cells...), 0)` (plus an inner byte offset): a by-value image of
@@ -919,8 +965,11 @@ impl<'a> Model<'a> {
 
     /// `Vm.Intrinsic("bytes_equal", 1, a, b, n)` reads `n` bytes at each address and nothing
     /// else: an operand that is a stack address becomes the by-value image of those bytes.
-    fn rewrite_compares(&self, text: &str, state: &State) -> Result<String, &'static str> {
+    fn rewrite_compares<'b>(&self, text: &'b str, state: &State) -> Result<std::borrow::Cow<'b, str>, &'static str> {
         const CALL: &str = "Vm.Intrinsic(\"bytes_equal\", 1, ";
+        if !text.contains(CALL) {
+            return Ok(std::borrow::Cow::Borrowed(text));
+        }
         let mut text = text.to_owned();
         let mut from = 0;
         while let Some(found) = text[from..].find(CALL) {
@@ -939,56 +988,144 @@ impl<'a> Model<'a> {
                 text.replace_range(args[index].clone(), &image);
             }
         }
-        Ok(text)
+        Ok(std::borrow::Cow::Owned(text))
     }
 
     /// Blank the address argument of every typed load through a frame address after checking
     /// its Mod/Ref range: such a load is a bounded consumer, not an escape of that address.
-    fn mask_frame_loads(&self, text: &str, state: &mut State) -> Result<String, &'static str> {
-        let mut text = text.to_owned();
-        let sites: Vec<Range<usize>> = tokens(&text)
-            .into_iter()
-            .filter(|r| text[r.clone()].starts_with("load_") && text[r.end..].starts_with('(') && !member(&text, r))
-            .collect();
-        for site in sites {
-            let Some((_, args)) = arguments(&text, site.end) else { continue };
-            if args.len() != 2 {
-                continue;
-            }
-            let Some(base) = self.resolve(&text[args[0].clone()], state).filter(|base| !stack_position(*base)) else {
-                continue;
-            };
-            let Some(offset) = integer(&text[args[1].clone()]).filter(|offset| (0..1 << 20).contains(offset)) else {
-                continue;
-            };
-            let bytes = width(&text[site.start + "load_".len()..site.end]).map_or(8, |(_, bytes)| bytes);
-            self.frame_access(base + offset, bytes, false, state)?;
-            let blank = " ".repeat(args[0].len());
-            text.replace_range(args[0].clone(), &blank);
-        }
-        // `bytes_equal` with a literal size reads exactly that many bytes at each operand.
+    fn mask_frame_loads<'b>(&self, text: &'b str, state: &mut State) -> Result<std::borrow::Cow<'b, str>, &'static str> {
         const COMPARE: &str = "Vm.Intrinsic(\"bytes_equal\", 1, ";
-        let mut from = 0;
-        while let Some(found) = text[from..].find(COMPARE) {
-            let open = from + found + "Vm.Intrinsic".len();
-            from = open;
-            let Some((_, args)) = arguments(&text, open) else { continue };
-            let Some(size) = args.get(4).filter(|_| args.len() == 5).and_then(|size| integer(&text[size.clone()]))
-            else {
-                continue;
-            };
-            for index in [2, 3] {
-                let Some(position) =
-                    self.resolve(&text[args[index].clone()], state).filter(|position| !stack_position(*position))
+        let has_load = text.contains("load_");
+        let has_compare = text.contains(COMPARE);
+        if !has_load && !has_compare {
+            return Ok(std::borrow::Cow::Borrowed(text));
+        }
+        let mut text = text.to_owned();
+        if has_load {
+            let sites: Vec<Range<usize>> = tokens(&text)
+                .into_iter()
+                .filter(|r| text[r.clone()].starts_with("load_") && text[r.end..].starts_with('(') && !member(&text, r))
+                .collect();
+            for site in sites {
+                let Some((_, args)) = arguments(&text, site.end) else { continue };
+                if args.len() != 2 {
+                    continue;
+                }
+                let Some(base) =
+                    self.resolve(&text[args[0].clone()], state).filter(|base| !stack_position(*base))
                 else {
                     continue;
                 };
-                self.frame_access(position, size, false, state)?;
-                let blank = " ".repeat(args[index].len());
-                text.replace_range(args[index].clone(), &blank);
+                let Some(offset) = integer(&text[args[1].clone()]).filter(|offset| (0..1 << 20).contains(offset)) else {
+                    continue;
+                };
+                let bytes = width(&text[site.start + "load_".len()..site.end]).map_or(8, |(_, bytes)| bytes);
+                self.frame_access(base + offset, bytes, false, state)?;
+                let blank = " ".repeat(args[0].len());
+                text.replace_range(args[0].clone(), &blank);
             }
         }
-        Ok(text)
+        if has_compare {
+            // `bytes_equal` with a literal size reads exactly that many bytes at each operand.
+            let mut from = 0;
+            while let Some(found) = text[from..].find(COMPARE) {
+                let open = from + found + "Vm.Intrinsic".len();
+                from = open;
+                let Some((_, args)) = arguments(&text, open) else { continue };
+                let Some(size) = args.get(4).filter(|_| args.len() == 5).and_then(|size| integer(&text[size.clone()]))
+                else {
+                    continue;
+                };
+                for index in [2, 3] {
+                    let Some(position) =
+                        self.resolve(&text[args[index].clone()], state).filter(|position| !stack_position(*position))
+                    else {
+                        continue;
+                    };
+                    self.frame_access(position, size, false, state)?;
+                    let blank = " ".repeat(args[index].len());
+                    text.replace_range(args[index].clone(), &blank);
+                }
+            }
+        }
+        Ok(std::borrow::Cow::Owned(text))
+    }
+
+    fn analyze_fast_check(&self, text: &str) -> FastCheck {
+        let mut array_escape = false;
+        let mut read_ids = Vec::new();
+        let mut mutated_cell_err = false;
+        let mut mutated_ids = Vec::new();
+        for span in tokens(text) {
+            if member(text, &span) {
+                continue;
+            }
+            let name = &text[span.clone()];
+            if name == "stack" {
+                read_ids.push(usize::MAX);
+                continue;
+            }
+            if self.arrays.contains_key(name) {
+                let literal = text[span.end..]
+                    .strip_prefix('[')
+                    .and_then(|rest| rest.split_once(']'))
+                    .is_some_and(|(index, _)| integer(index).is_some());
+                array_escape |= !literal;
+                continue;
+            }
+            if let Some(id) = self.id(name) {
+                read_ids.push(id);
+                let before = text[..span.start].trim_end();
+                let after = text[span.end..].trim_start();
+                let by_reference = before.ends_with('&')
+                    || before.ends_with('@')
+                    || ["ref", "out", "in"].iter().any(|word| {
+                        before
+                            .strip_suffix(word)
+                            .is_some_and(|rest| !rest.ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_'))
+                    });
+                let mutated = (after.starts_with('=') && !after.starts_with("=="))
+                    || super::stack_lift::begins_with_update(after)
+                    || [".", "[", "!."].iter().any(|operator| after.starts_with(operator))
+                    || before.ends_with("++")
+                    || before.ends_with("--");
+                if by_reference || mutated {
+                    if self.cells.contains_key(&id) {
+                        mutated_cell_err = true;
+                    } else {
+                        mutated_ids.push(id);
+                    }
+                }
+            }
+        }
+        FastCheck { array_escape, read_ids, mutated_cell_err, mutated_ids }
+    }
+
+    fn apply_fast_check(&self, fc: &FastCheck, state: &mut State) -> Result<(), &'static str> {
+        let mut escaped = fc.array_escape;
+        for &id in &fc.read_ids {
+            if id == usize::MAX {
+                return Err("address: stack address expression passed to a call, returned or stored");
+            }
+            match state[id] {
+                Val::Plain(..) => {}
+                Val::Ptr(position) if !stack_position(position) => match param_of(position) {
+                    Some((index, _)) => self.record_escape(index),
+                    None => escaped = true,
+                },
+                _ => return Err(ESCAPE),
+            }
+        }
+        if escaped {
+            state[self.escape] = Val::Conflict;
+        }
+        if fc.mutated_cell_err {
+            return Err("stack cell passed by reference or mutated in place");
+        }
+        for &id in &fc.mutated_ids {
+            state[id] = Val::unknown();
+        }
+        Ok(())
     }
 
     /// Every remaining value read must be a plain value; the stack array may not be named.
@@ -1028,6 +1165,10 @@ impl<'a> Model<'a> {
     /// An opaque expression or statement: bounded frame loads, plain reads, in-place updates.
     fn check(&self, text: &str, state: &mut State) -> Result<(), &'static str> {
         let masked = self.mask_frame_loads(text, state)?;
+        if matches!(masked, std::borrow::Cow::Borrowed(_)) {
+            let fc = self.analyze_fast_check(text);
+            return self.apply_fast_check(&fc, state);
+        }
         if self.check_reads(&masked, state)? {
             state[self.escape] = Val::Conflict;
         }
@@ -1146,10 +1287,13 @@ impl<'a> Model<'a> {
     }
 
     fn temporary(&self, prefix: &str, emit: &mut Emit) -> String {
+        let names = self.names.get_or_init(|| {
+            self.lines.iter().flat_map(|line| tokens(line).into_iter().map(|r| line[r].to_owned())).collect()
+        });
         loop {
             let name = format!("{prefix}_{}", emit.temporaries);
             emit.temporaries += 1;
-            if !self.names.contains(&name) {
+            if !names.contains(&name) {
                 break name;
             }
         }
@@ -1163,24 +1307,29 @@ impl<'a> Model<'a> {
     /// and keeps its text. Every other argument is treated as in an opaque statement.
     fn bounded_call(
         &self,
-        text: &str,
+        index: usize,
+        text: &'a str,
         indent: &str,
         state: &mut State,
         emit: &mut Option<&mut Emit>,
     ) -> Result<bool, &'static str> {
         let Some(callees) = self.callees else { return Ok(false) };
-        let Some(site) = CallSite::parse(text) else { return Ok(false) };
-        let uses = match site.callee {
-            Callee::Script(program, pc) => callees.script(program, pc, site.args.len()),
-            Callee::Local(name) => callees.local(name, site.args.len()),
-            Callee::Native(name) => callees.native(name, site.args.len()),
-            Callee::Opaque => None,
-        };
-        let uses = uses.filter(|uses| uses.len() == site.args.len());
-        if uses.is_none() && matches!(site.callee, Callee::Local(_)) {
-            // Not a function of this listing: `store_i32(…)` and other helpers have this shape.
-            return Ok(false);
-        }
+        let cached = self.call_cache[index].get_or_init(|| {
+            let site = CallSite::parse(text)?;
+            let uses = match site.callee {
+                Callee::Script(program, pc) => callees.script(program, pc, site.args.len()),
+                Callee::Local(name) => callees.local(name, site.args.len()),
+                Callee::Native(name) => callees.native(name, site.args.len()),
+                Callee::Opaque => None,
+            }
+            .filter(|uses| uses.len() == site.args.len());
+            if uses.is_none() && matches!(site.callee, Callee::Local(_)) {
+                // Not a function of this listing: `store_i32(…)` and other helpers have this shape.
+                return None;
+            }
+            Some(CachedCall { site, uses })
+        });
+        let Some(CachedCall { site, uses }) = cached.as_ref() else { return Ok(false) };
         // Opt-in assumption: an `INSERT` temporary passed to a callee without a summary is used
         // within its own cells only and not kept.
         let assumed = |position: i64| {
@@ -1248,7 +1397,7 @@ impl<'a> Model<'a> {
                 _ => {
                     let value = self.rewrite_loads(argument, state, emit)?;
                     self.check(&value, state)?;
-                    texts.push(value);
+                    texts.push(value.into_owned());
                 }
             }
         }
@@ -1361,7 +1510,7 @@ impl<'a> Model<'a> {
                 None => {
                     let value = self.rewrite_loads(argument, state, emit)?;
                     self.check(&value, state)?;
-                    texts.push(value);
+                    texts.push(value.into_owned());
                 }
             }
         }
@@ -1480,8 +1629,10 @@ impl<'a> Model<'a> {
     }
 
     /// Assign `value` to a variable or cell: a symbolic address, a copy, or a plain expression.
+    #[allow(clippy::too_many_arguments)]
     fn assign(
         &self,
+        line_index: Option<usize>,
         target: Option<usize>,
         left: &str,
         declared: Option<&str>,
@@ -1519,7 +1670,16 @@ impl<'a> Model<'a> {
             None => match self.id(&value).filter(|_| identifier(&value)) {
                 Some(source) => state[source],
                 None => {
-                    self.check(&value, state)?;
+                    if let (Some(idx), std::borrow::Cow::Borrowed(raw)) = (line_index, &value) {
+                        if !raw.contains("load_") && !raw.contains("Vm.Intrinsic(\"bytes_equal\", 1, ") {
+                            let fc = self.rhs_check_cache[idx].get_or_init(|| self.analyze_fast_check(raw));
+                            self.apply_fast_check(fc, state)?;
+                        } else {
+                            self.check(raw, state)?;
+                        }
+                    } else {
+                        self.check(&value, state)?;
+                    }
                     literal(&value).map_or(Val::unknown(), Val::constant)
                 }
             },
@@ -1534,7 +1694,7 @@ impl<'a> Model<'a> {
             None => {}
         }
         if let Some(emit) = emit {
-            if declared.is_some() || left != value {
+            if declared.is_some() || left != &*value {
                 let kind = declared.map(|kind| format!("{kind} ")).unwrap_or_default();
                 emit.lines.push(format!("{indent}{kind}{left} = {value};"));
             }
@@ -1586,7 +1746,7 @@ impl<'a> Model<'a> {
             emit.stores += 1;
         }
         if bytes == 8 {
-            return self.assign(Some(id), name, None, value, indent, state, emit);
+            return self.assign(None, Some(id), name, None, value, indent, state, emit);
         }
         let value = self.rewrite_loads(value, state, emit)?;
         if self.resolve(&value, state).is_some() {
@@ -1718,14 +1878,14 @@ impl<'a> Model<'a> {
                         for item in items {
                             let value = self.rewrite_loads(item, state, emit)?;
                             self.check(&value, state)?;
-                            values.push(value);
+                            values.push(value.into_owned());
                         }
                         format!("Vm.Address(new VmValues({}), 0)", values.join(", "))
                     }
                     (None, None) => {
                         let text = self.rewrite_loads(args[3], state, emit)?;
                         self.check(&text, state)?;
-                        text
+                        text.into_owned()
                     }
                 };
                 self.copy_into_cells(args[0], target, size, &values, indent, state, emit)?;
@@ -1739,7 +1899,7 @@ impl<'a> Model<'a> {
                 let before = state.clone();
                 let mut values = Vec::new();
                 for item in &items {
-                    values.push(self.rewrite_loads(item, &before, &mut None)?);
+                    values.push(self.rewrite_loads(item, &before, &mut None)?.into_owned());
                 }
                 for (earlier, (name, _)) in names.iter().enumerate() {
                     let reread = values[earlier + 1..]
@@ -1751,7 +1911,7 @@ impl<'a> Model<'a> {
                 }
                 for (item, (name, id)) in items.iter().zip(&names) {
                     let mut scratch = before.clone();
-                    self.assign(Some(*id), name, None, item, indent, &mut scratch, emit)?;
+                    self.assign(None, Some(*id), name, None, item, indent, &mut scratch, emit)?;
                     // Effects of the value expression itself (frame writes, escapes) persist.
                     for (index, value) in scratch.iter().enumerate() {
                         if index == *id || *value != before[index] {
@@ -1769,7 +1929,7 @@ impl<'a> Model<'a> {
                     None => {
                         let text = self.rewrite_loads(args[2], state, emit)?;
                         self.check(&text, state)?;
-                        text
+                        text.into_owned()
                     }
                 };
                 let values = match (stack(source), source, value_list(args[3])) {
@@ -1799,14 +1959,14 @@ impl<'a> Model<'a> {
                         for item in items {
                             let value = self.rewrite_loads(item, state, emit)?;
                             self.check(&value, state)?;
-                            values.push(value);
+                            values.push(value.into_owned());
                         }
                         format!("Vm.Address(new VmValues({}), 0)", values.join(", "))
                     }
                     (None, None, None) => {
                         let text = self.rewrite_loads(args[3], state, emit)?;
                         self.check(&text, state)?;
-                        text
+                        text.into_owned()
                     }
                 };
                 if let Some(emit) = emit {
@@ -1829,35 +1989,53 @@ impl<'a> Model<'a> {
     fn step(&self, index: usize, state: &mut State, emit: &mut Option<&mut Emit>) -> Result<(), &'static str> {
         let line = &self.lines[index];
         let text = line.trim();
-        let indent = &line[..line.len() - line.trim_start().len()];
         if index == self.declaration {
             return Ok(());
         }
+        // Fast path for structural/control statements that cannot reference any variable or array.
+        if text.is_empty()
+            || matches!(text, "{" | "}" | "return;")
+            || text.starts_with("//")
+            || text.starts_with('[')
+            || (text.starts_with("L_") && text.ends_with(':') && identifier(&text[..text.len() - 1]))
+            || text
+                .strip_prefix("goto ")
+                .and_then(|s| s.strip_suffix(';'))
+                .is_some_and(|s| s.starts_with("L_") && identifier(s))
+        {
+            if let Some(emit) = emit {
+                emit.lines.push(line.clone());
+            }
+            return Ok(());
+        }
+        let indent = &line[..line.len() - line.trim_start().len()];
         if text.starts_with("ref VmValue ") {
             if let Some(emit) = emit {
-                match self.aliases.values().find(|(_, declaration)| *declaration == index) {
+                match self.alias_line_cell.get(&index).and_then(|cell| self.aliases.get(cell)) {
                     Some((name, _)) => emit.lines.push(format!("{indent}VmValue {name} = default;")),
                     None => emit.lines.push(line.clone()),
                 }
             }
             return Ok(());
         }
-        for (call, copy) in [("Array.Copy", true), ("Array.Clear", false)] {
-            let Some(args) = statement_call(text, call).filter(|args| args.contains(&"stack")) else { continue };
-            let numbers: Vec<Option<i64>> = args.iter().map(|arg| integer(arg)).collect();
-            match (copy, args.as_slice(), numbers.as_slice()) {
-                (true, ["stack", _, "stack", _, _], [_, Some(from), _, Some(to), Some(cells)]) => {
-                    self.copy_cells(*from, *to, *cells, indent, state, emit)?
+        if text.starts_with("Array.") {
+            for (call, copy) in [("Array.Copy", true), ("Array.Clear", false)] {
+                let Some(args) = statement_call(text, call).filter(|args| args.contains(&"stack")) else { continue };
+                let numbers: Vec<Option<i64>> = args.iter().map(|arg| integer(arg)).collect();
+                match (copy, args.as_slice(), numbers.as_slice()) {
+                    (true, ["stack", _, "stack", _, _], [_, Some(from), _, Some(to), Some(cells)]) => {
+                        self.copy_cells(*from, *to, *cells, indent, state, emit)?
+                    }
+                    (false, ["stack", _, _], [_, Some(cell), Some(cells)]) => {
+                        self.clear_cells(*cell, *cells, indent, state, emit)?
+                    }
+                    _ => return Err("unsupported use of the stack array"),
                 }
-                (false, ["stack", _, _], [_, Some(cell), Some(cells)]) => {
-                    self.clear_cells(*cell, *cells, indent, state, emit)?
+                if let Some(emit) = emit {
+                    emit.blocks += 1;
                 }
-                _ => return Err("unsupported use of the stack array"),
+                return Ok(());
             }
-            if let Some(emit) = emit {
-                emit.blocks += 1;
-            }
-            return Ok(());
         }
         if !self.parameters.is_empty() && text.starts_with("public static ") {
             // Summary mode: the signature names the parameters; it reads nothing.
@@ -1879,45 +2057,61 @@ impl<'a> Model<'a> {
             }
             return Ok(());
         }
-        if self.bounded_call(text, indent, state, emit)? {
+        let has_paren = text.contains('(');
+        if has_paren && self.callees.is_some() && self.bounded_call(index, text, indent, state, emit)? {
             return Ok(());
         }
-        if self.bounded_native(text, indent, state, emit)? {
+        if has_paren && !self.effects.is_empty() && self.bounded_native(text, indent, state, emit)? {
             return Ok(());
         }
-        if let Some(args) = statement_call(text, "Vm.Intrinsic") {
-            if self.block(&args, indent, state, emit)? {
-                return Ok(());
-            }
-        }
-        if let Some(kind) = text.strip_prefix("store_").and_then(|rest| rest.split_once('(')).map(|(kind, _)| kind) {
-            if let Some(args) = statement_call(text, &format!("store_{kind}")).filter(|args| args.len() == 3) {
-                match (self.resolve(args[0], state), integer(args[1])) {
-                    (Some(base), _) if stack_position(base) => {
-                        return self.store(kind, base, args[1], args[2], indent, state, emit);
-                    }
-                    (Some(base), Some(offset)) if (0..1 << 20).contains(&offset) => {
-                        // A bounded store through a frame address keeps its text.
-                        let value = self.rewrite_loads(args[2], state, emit)?;
-                        self.check(&value, state)?;
-                        let bytes = width(kind).map_or(8, |(_, bytes)| bytes);
-                        self.frame_access(base + offset, bytes, true, state)?;
-                        if let Some(emit) = emit {
-                            emit.lines.push(format!("{indent}store_{kind}({}, {}, {value});", args[0], args[1]));
-                        }
-                        return Ok(());
-                    }
-                    _ => {}
+        if text.starts_with("Vm.Intrinsic(") {
+            if let Some(args) = statement_call(text, "Vm.Intrinsic") {
+                if self.block(&args, indent, state, emit)? {
+                    return Ok(());
                 }
             }
         }
-        if let Some((declared, target, value)) = assignment(text) {
-            return self.assign(self.id(target), target, declared, value, indent, state, emit);
+        if text.starts_with("store_") {
+            if let Some(kind) = text.strip_prefix("store_").and_then(|rest| rest.split_once('(')).map(|(kind, _)| kind) {
+                if let Some(args) = statement_call(text, &format!("store_{kind}")).filter(|args| args.len() == 3) {
+                    match (self.resolve(args[0], state), integer(args[1])) {
+                        (Some(base), _) if stack_position(base) => {
+                            return self.store(kind, base, args[1], args[2], indent, state, emit);
+                        }
+                        (Some(base), Some(offset)) if (0..1 << 20).contains(&offset) => {
+                            // A bounded store through a frame address keeps its text.
+                            let value = self.rewrite_loads(args[2], state, emit)?;
+                            self.check(&value, state)?;
+                            let bytes = width(kind).map_or(8, |(_, bytes)| bytes);
+                            self.frame_access(base + offset, bytes, true, state)?;
+                            if let Some(emit) = emit {
+                                emit.lines.push(format!("{indent}store_{kind}({}, {}, {value});", args[0], args[1]));
+                            }
+                            return Ok(());
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        if text.contains(" = ") {
+            if let Some((declared, target, value)) = assignment(text) {
+                return self.assign(Some(index), self.id(target), target, declared, value, indent, state, emit);
+            }
         }
         let rewritten = self.rewrite_loads(line, state, emit)?;
-        self.check(&rewritten, state)?;
+        if let std::borrow::Cow::Borrowed(raw) = &rewritten {
+            if !raw.contains("load_") && !raw.contains("Vm.Intrinsic(\"bytes_equal\", 1, ") {
+                let fc = self.line_check_cache[index].get_or_init(|| self.analyze_fast_check(raw));
+                self.apply_fast_check(fc, state)?;
+            } else {
+                self.check(raw, state)?;
+            }
+        } else {
+            self.check(&rewritten, state)?;
+        }
         if let Some(emit) = emit {
-            emit.lines.push(rewritten);
+            emit.lines.push(rewritten.into_owned());
         }
         Ok(())
     }
@@ -1968,8 +2162,9 @@ impl<'a> Model<'a> {
         Ok(result)
     }
 
-    /// The state on entry to every reachable statement, at the fixed point.
-    fn solve(&self) -> Result<Vec<Option<State>>, &'static str> {
+    /// Partition statements into maximal straight-line basic blocks and solve to a fixed point
+    /// using dirty-block tracking, avoiding per-statement State clones and redundant re-evaluations.
+    fn solve_blocks(&self) -> Result<(Vec<Range<usize>>, Vec<Option<State>>), &'static str> {
         let count = self.lines.len();
         if count.saturating_mul(self.ids.len() + 1) > MAX_STATE_CELLS {
             return Err("function too large for the stack cell proof");
@@ -1993,46 +2188,125 @@ impl<'a> Model<'a> {
                 }
             }
         }
+        let survey = self.parameters.is_empty() && std::env::var_os("SC_CELL_SITES").is_some();
+        if survey {
+            let input = self.solve_survey(entry, &successors)?;
+            let blocks = (0..count).map(|i| i..i + 1).collect();
+            return Ok((blocks, input));
+        }
+        if count == 0 {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let mut in_degree = vec![0u32; count];
+        for succs in &successors {
+            for &next in succs {
+                in_degree[next] += 1;
+            }
+        }
+        let mut block_of = vec![0usize; count];
+        let mut blocks: Vec<Range<usize>> = Vec::new();
+        let mut start = 0;
+        for i in 1..count {
+            let is_leader = in_degree[i] != 1 || successors[i - 1].as_slice() != [i];
+            if is_leader {
+                let bid = blocks.len();
+                blocks.push(start..i);
+                for slot in &mut block_of[start..i] {
+                    *slot = bid;
+                }
+                start = i;
+            }
+        }
+        let last_bid = blocks.len();
+        blocks.push(start..count);
+        for slot in &mut block_of[start..count] {
+            *slot = last_bid;
+        }
+        let nblocks = blocks.len();
+        let block_succs: Vec<Vec<usize>> = blocks
+            .iter()
+            .map(|range| successors[range.end - 1].iter().map(|&next| block_of[next]).collect())
+            .collect();
+        let mut block_in: Vec<Option<State>> = vec![None; nblocks];
+        block_in[0] = Some(entry);
+        let mut dirty = vec![false; nblocks];
+        dirty[0] = true;
+        let mut rounds = 0;
+        let switch = if self.frame { "SC_FRAME_CELL_STATS" } else { "SC_STACK_CELL_STATS" };
+        let label = if self.frame { "frame-cells-site" } else { "stack-cells-site" };
+        loop {
+            let mut changed = false;
+            for b in 0..nblocks {
+                if !dirty[b] {
+                    continue;
+                }
+                dirty[b] = false;
+                let Some(mut state) = block_in[b].clone() else { continue };
+                for index in blocks[b].clone() {
+                    if let Err(reason) = self.checked_step(index, &mut state, &mut None) {
+                        if self.parameters.is_empty() && std::env::var_os(switch).is_some() {
+                            eprintln!("{label}\t{reason}\t{}", self.lines[index].trim());
+                        }
+                        return Err(reason);
+                    }
+                }
+                for &next_b in &block_succs[b] {
+                    match &mut block_in[next_b] {
+                        Some(known) => {
+                            let mut next_changed = false;
+                            for (old, new) in known.iter_mut().zip(&state) {
+                                let joined = old.join(*new);
+                                next_changed |= joined != *old;
+                                *old = joined;
+                            }
+                            if next_changed {
+                                dirty[next_b] = true;
+                                changed = true;
+                            }
+                        }
+                        empty => {
+                            *empty = Some(state.clone());
+                            dirty[next_b] = true;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+            rounds += 1;
+            if rounds > MAX_ROUNDS {
+                return Err("stack cell proof did not converge");
+            }
+        }
+        Ok((blocks, block_in))
+    }
+
+    /// Statement-level survey fallback used only when `SC_CELL_SITES` is set.
+    fn solve_survey(&self, entry: State, successors: &[Vec<usize>]) -> Result<Vec<Option<State>>, &'static str> {
+        let count = self.lines.len();
         let mut input: Vec<Option<State>> = vec![None; count];
         input[0] = Some(entry);
         let mut rounds = 0;
-        // Diagnostic only (`SC_CELL_SITES=all`): keep going after a refusal, treating the
-        // refused statement as opaque, to list every blocking statement of the function.
-        let survey = self.parameters.is_empty() && std::env::var_os("SC_CELL_SITES").is_some();
         let mut refusals: BTreeMap<usize, &'static str> = BTreeMap::new();
         let mut frame_escapes: BTreeSet<usize> = BTreeSet::new();
         loop {
             let mut changed = false;
             for index in 0..count {
                 let Some(mut state) = input[index].clone() else { continue };
-                let before = survey.then(|| state.clone());
-                if survey {
-                    // List every statement that lets a frame address reach an unknown consumer.
-                    let mut probe = state.clone();
-                    probe[self.escape] = Val::unknown();
-                    if self.step(index, &mut probe, &mut None).is_ok() && probe[self.escape] == Val::Conflict {
-                        frame_escapes.insert(index);
-                    }
+                let before = state.clone();
+                // List every statement that lets a frame address reach an unknown consumer.
+                let mut probe = state.clone();
+                probe[self.escape] = Val::unknown();
+                if self.step(index, &mut probe, &mut None).is_ok() && probe[self.escape] == Val::Conflict {
+                    frame_escapes.insert(index);
                 }
                 if let Err(reason) = self.checked_step(index, &mut state, &mut None) {
-                    let (switch, label) = if self.frame {
-                        ("SC_FRAME_CELL_STATS", "frame-cells-site")
-                    } else {
-                        ("SC_STACK_CELL_STATS", "stack-cells-site")
-                    };
-                    if let Some(before) = before {
-                        refusals.insert(index, reason);
-                        state = before;
-                        if let Some(id) =
-                            assignment(self.lines[index].trim()).and_then(|(_, target, _)| self.id(target))
-                        {
-                            state[id] = Val::unknown();
-                        }
-                    } else {
-                        if self.parameters.is_empty() && std::env::var_os(switch).is_some() {
-                            eprintln!("{label}\t{reason}\t{}", self.lines[index].trim());
-                        }
-                        return Err(reason);
+                    refusals.insert(index, reason);
+                    state = before;
+                    if let Some(id) = assignment(self.lines[index].trim()).and_then(|(_, target, _)| self.id(target)) {
+                        state[id] = Val::unknown();
                     }
                 }
                 for &next in &successors[index] {
@@ -2090,11 +2364,13 @@ impl<'a> Model<'a> {
 
     /// Summary mode: what this function does through each parameter if it is a pointer.
     fn summary(self) -> Result<Vec<Use>, &'static str> {
-        let input = self.solve()?;
+        let (blocks, block_in) = self.solve_blocks()?;
         self.recording.set(true);
-        for (index, state) in input.iter().enumerate() {
-            if let Some(state) = state {
-                self.checked_step(index, &mut state.clone(), &mut None)?;
+        for (range, state) in blocks.into_iter().zip(block_in) {
+            if let Some(mut state) = state {
+                for index in range {
+                    self.checked_step(index, &mut state, &mut None)?;
+                }
             }
         }
         Ok(self
@@ -2110,21 +2386,29 @@ impl<'a> Model<'a> {
     }
 
     fn rewrite(self, definitions: &mut Definitions) -> Result<(Vec<String>, Outcome), &'static str> {
-        let count = self.lines.len();
-        let input = self.solve()?;
+        let (blocks, block_in) = self.solve_blocks()?;
         let mut emit = Emit::default();
-        for index in 0..count {
-            let line = &self.lines[index];
-            match input[index].clone() {
-                Some(mut state) => self.checked_step(index, &mut state, &mut Some(&mut emit))?,
-                // Unreachable statement: kept unless it names the array, which no longer exists.
-                None if tokens(line).iter().any(|r| &line[r.clone()] == "stack" && !member(line, r)) => {
-                    if let Some((Some(kind), target, _)) = assignment(line.trim()) {
-                        let indent = &line[..line.len() - line.trim_start().len()];
-                        emit.lines.push(format!("{indent}{kind} {target} = default;"));
+        for (range, state) in blocks.into_iter().zip(block_in) {
+            match state {
+                Some(mut state) => {
+                    for index in range {
+                        self.checked_step(index, &mut state, &mut Some(&mut emit))?;
                     }
                 }
-                None => emit.lines.push(line.clone()),
+                None => {
+                    for index in range {
+                        let line = &self.lines[index];
+                        // Unreachable statement: kept unless it names the array, which no longer exists.
+                        if tokens(line).iter().any(|r| &line[r.clone()] == "stack" && !member(line, r)) {
+                            if let Some((Some(kind), target, _)) = assignment(line.trim()) {
+                                let indent = &line[..line.len() - line.trim_start().len()];
+                                emit.lines.push(format!("{indent}{kind} {target} = default;"));
+                            }
+                        } else {
+                            emit.lines.push(line.clone());
+                        }
+                    }
+                }
             }
         }
         if emit.lines.iter().any(|line| tokens(line).iter().any(|r| &line[r.clone()] == "stack" && !member(line, r))) {
@@ -2220,6 +2504,9 @@ pub(super) fn recover_with_effects(
     callees: Option<&dyn Callees>,
     definitions: &mut Definitions,
 ) -> (Vec<String>, Outcome) {
+    if !lines.iter().any(|line| line.trim() == DECLARATION) {
+        return (lines, Outcome::Skipped);
+    }
     let normalized = normalize(&lines);
     let result = match Model::new(&normalized, false, effects, callees, None) {
         Ok(None) => return (lines, Outcome::Skipped),

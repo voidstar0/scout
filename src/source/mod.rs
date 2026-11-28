@@ -484,125 +484,152 @@ fn convert_listing_with_modref(
             }
         }
     }
-    let tables = listing::tables(&parsed);
-    let storage = storage::Helpers::new(&parsed);
-    let mut bodies: Vec<Option<Vec<Stmt>>> =
-        parsed.functions.iter().map(|function| syntax::parse_body(&function.body)).collect();
-    let all_sites: Vec<Option<Sites>> = parsed
-        .functions
-        .iter()
-        .zip(&bodies)
-        .map(|(function, body)| body.as_ref().map(|body| sites(function, body, &model, &tables)))
-        .collect();
-    place_instances(&mut model, &parsed.functions, &all_sites);
-    name_methods(&mut model, &parsed.functions);
+    let tables = { let _p = crate::profile::span("src.tables"); listing::tables(&parsed) };
+    let storage = { let _p = crate::profile::span("src.storage_helpers"); storage::Helpers::new(&parsed) };
+    let mut bodies: Vec<Option<Vec<Stmt>>> = {
+        let _p = crate::profile::span("src.parse_bodies");
+        parsed.functions.iter().map(|function| syntax::parse_body(&function.body)).collect()
+    };
+    let all_sites: Vec<Option<Sites>> = {
+        let _p = crate::profile::span("src.sites");
+        parsed
+            .functions
+            .iter()
+            .zip(&bodies)
+            .map(|(function, body)| body.as_ref().map(|body| sites(function, body, &model, &tables)))
+            .collect()
+    };
+    {
+        let _p = crate::profile::span("src.place_and_name");
+        place_instances(&mut model, &parsed.functions, &all_sites);
+        name_methods(&mut model, &parsed.functions);
+    }
 
-    let mut hints = signatures::infer(&parsed.functions, &model, &tables, &mut bodies);
+    let mut hints = { let _p = crate::profile::span("src.signatures"); signatures::infer(&parsed.functions, &model, &tables, &mut bodies) };
     if program.is_some() {
+        let _p = crate::profile::span("src.db_signatures");
         types::database::signatures(&model, &parsed.functions, &mut hints);
     }
-    let global_widths = if bodies.iter().any(|body| body.as_deref().is_none_or(has_raw)) {
-        Default::default()
-    } else {
-        globals::widths(&bodies, &tables)
+    let global_widths = {
+        let _p = crate::profile::span("src.global_widths");
+        if bodies.iter().any(|body| body.as_deref().is_none_or(has_raw)) {
+            Default::default()
+        } else {
+            globals::widths(&bodies, &tables)
+        }
     };
-    let mut helpers = recover::setters(&model, &tables, &parsed.functions, &mut bodies);
-    let subscriptions = subscription::recover(&model, &tables, &parsed.functions, &mut bodies, &mut helpers);
-    let event_params = events::group(&subscriptions, &parsed.functions, &model, &tables, &mut bodies);
+    let mut helpers = { let _p = crate::profile::span("src.recover_setters"); recover::setters(&model, &tables, &parsed.functions, &mut bodies) };
+    let subscriptions = { let _p = crate::profile::span("src.subscription"); subscription::recover(&model, &tables, &parsed.functions, &mut bodies, &mut helpers) };
+    let event_params = { let _p = crate::profile::span("src.events"); events::group(&subscriptions, &parsed.functions, &model, &tables, &mut bodies) };
     let mut used_partial_globals = std::collections::BTreeSet::new();
     let mut uses = Vec::new();
     let mut globals = std::collections::BTreeSet::new();
-    let inference = program.map(|_| types::render::Index::new(&model, &tables, &parsed.functions));
+    let inference = { let _p = crate::profile::span("src.types_index"); program.map(|_| types::render::Index::new(&model, &tables, &parsed.functions)) };
     let mut local_types: Vec<Option<_>> = (0..bodies.len()).map(|_| None).collect();
-    for (index, body) in bodies.iter_mut().enumerate() {
-        let Some(body) = body else { continue };
-        let method = &model.methods[index];
-        let instance = method.role != Role::Static;
-        if has_raw(body) {
-            continue;
-        }
-        cleanup::drop_empty_original(body);
-        if let Some(class) = method.class {
-            if model.classes[class].kind == ClassKind::Struct {
-                if let Some(receiver) = this_param(&parsed.functions[index]) {
-                    fold::generic_receivers(body, receiver, &tables);
+    {
+        let _p_loop = crate::profile::span("src.main_fn_loop");
+        for (index, body) in bodies.iter_mut().enumerate() {
+            let Some(body) = body else { continue };
+            let method = &model.methods[index];
+            let instance = method.role != Role::Static;
+            if has_raw(body) {
+                continue;
+            }
+            {
+                let _p = crate::profile::span("src.fn.folds");
+                cleanup::drop_empty_original(body);
+                if let Some(class) = method.class {
+                    if model.classes[class].kind == ClassKind::Struct {
+                        if let Some(receiver) = this_param(&parsed.functions[index]) {
+                            fold::generic_receivers(body, receiver, &tables);
+                        }
+                    }
                 }
+                if let Some(receiver) = this_param(&parsed.functions[index]).filter(|_| instance) {
+                    fold::reference_fallbacks(body, receiver);
+                }
+                fold::forwarded_results(body, &tables);
+                if let Some(receiver) = this_param(&parsed.functions[index]).filter(|_| instance) {
+                    fold::boxed_structs(body, &model, &tables, receiver);
+                }
+                fold::packed_values(body);
+                fold::boxed_arrays(body, &tables);
             }
-        }
-        if let Some(receiver) = this_param(&parsed.functions[index]).filter(|_| instance) {
-            fold::reference_fallbacks(body, receiver);
-        }
-        fold::forwarded_results(body, &tables);
-        if let Some(receiver) = this_param(&parsed.functions[index]).filter(|_| instance) {
-            fold::boxed_structs(body, &model, &tables, receiver);
-        }
-        fold::packed_values(body);
-        fold::boxed_arrays(body, &tables);
-        let call_modref = |callee: &str, index, arity| {
-            if let Some(native) = callee.strip_prefix("Natives.").and_then(|name| tables.natives.get(name)) {
-                let rva = u32::try_from(names::hex(&native.rva, None)?).ok()?;
-                let hash = names::hex(&native.hash, Some(16))?;
-                return native_modref(rva, hash, index, arity);
-            }
-            let identity = rewrite::imported_id(callee).or_else(|| {
-                let function = model.by_name.get(callee)?;
-                Some((model.program, parsed.functions[*function].pc))
-            });
-            let (program, pc) = identity?;
-            modref(program, pc, index, arity)
-        };
-        fold::result_addresses(body, &|callee, index, arity| {
-            matches!(call_modref(callee, index, arity),
-                Some(crate::lower::modref::Use::Bounded { lo, hi, writes: false, .. }) if lo >= 0 && hi <= 8)
-        });
-        fold::bounded_frame_arguments(body, &call_modref);
-        let mut inferred = inference.as_ref().map(|evidence| evidence.infer(index, body));
-        for (part, body) in std::iter::once(body)
-            .chain(helpers.iter_mut().filter(|helper| helper.context == index).map(|helper| &mut helper.body))
-            .enumerate()
-        {
-            let mut ctx = rewrite::Context {
-                model: &model,
-                tables: &tables,
-                functions: &parsed.functions,
-                index,
-                this: instance.then(|| this_param(&parsed.functions[index]).map(str::to_string)).flatten(),
-                typed: if part == 0 {
-                    inferred.as_mut().map(|types| std::mem::take(&mut types.layouts)).unwrap_or_default()
-                } else {
-                    HashMap::new()
-                },
-                uses: Default::default(),
-                globals: Default::default(),
-                global_widths: &global_widths,
-                partial_globals: Default::default(),
-                receivers: Default::default(),
-                argument_names: Default::default(),
-                named_fields: Default::default(),
-                views: Default::default(),
-                rendered_types: Default::default(),
+            let call_modref = |callee: &str, index, arity| {
+                if let Some(native) = callee.strip_prefix("Natives.").and_then(|name| tables.natives.get(name)) {
+                    let rva = u32::try_from(names::hex(&native.rva, None)?).ok()?;
+                    let hash = names::hex(&native.hash, Some(16))?;
+                    return native_modref(rva, hash, index, arity);
+                }
+                let identity = rewrite::imported_id(callee).or_else(|| {
+                    let function = model.by_name.get(callee)?;
+                    Some((model.program, parsed.functions[*function].pc))
+                });
+                let (program, pc) = identity?;
+                modref(program, pc, index, arity)
             };
-            storage.pair_returns(body, &tables);
-            ctx.rewrite(body, &call_modref);
-            storage.buffer_copies(&mut ctx, body);
-            if let Some(program) = program {
-                storage::constant_arrays(program, &ctx, body);
+            {
+                let _p = crate::profile::span("src.fn.modref_folds");
+                fold::result_addresses(body, &|callee, index, arity| {
+                    matches!(call_modref(callee, index, arity),
+                        Some(crate::lower::modref::Use::Bounded { lo, hi, writes: false, .. }) if lo >= 0 && hi <= 8)
+                });
+                fold::bounded_frame_arguments(body, &call_modref);
             }
-            let renamed = cleanup::run(&mut ctx, body);
-            if part == 0 {
-                if let Some(types) = &mut inferred {
-                    types.labels = std::mem::take(&mut types.labels)
-                        .into_iter()
-                        .map(|(old, ty)| (renamed.get(&old).cloned().unwrap_or(old), ty))
-                        .collect();
+            let mut inferred = {
+                let _p = crate::profile::span("src.fn.types_infer");
+                inference.as_ref().map(|evidence| evidence.infer(index, body))
+            };
+            for (part, body) in std::iter::once(body)
+                .chain(helpers.iter_mut().filter(|helper| helper.context == index).map(|helper| &mut helper.body))
+                .enumerate()
+            {
+                let mut ctx = rewrite::Context {
+                    model: &model,
+                    tables: &tables,
+                    functions: &parsed.functions,
+                    index,
+                    this: instance.then(|| this_param(&parsed.functions[index]).map(str::to_string)).flatten(),
+                    typed: if part == 0 {
+                        inferred.as_mut().map(|types| std::mem::take(&mut types.layouts)).unwrap_or_default()
+                    } else {
+                        HashMap::new()
+                    },
+                    uses: Default::default(),
+                    globals: Default::default(),
+                    global_widths: &global_widths,
+                    partial_globals: Default::default(),
+                    receivers: Default::default(),
+                    argument_names: Default::default(),
+                    named_fields: Default::default(),
+                    views: Default::default(),
+                    rendered_types: Default::default(),
+                };
+                {
+                    let _p = crate::profile::span("src.fn.rewrite");
+                    storage.pair_returns(body, &tables);
+                    ctx.rewrite(body, &call_modref);
+                    storage.buffer_copies(&mut ctx, body);
+                    if let Some(program) = program {
+                        storage::constant_arrays(program, &ctx, body);
+                    }
                 }
+                let renamed = { let _p = crate::profile::span("src.fn.cleanup"); cleanup::run(&mut ctx, body) };
+                if part == 0 {
+                    if let Some(types) = &mut inferred {
+                        types.labels = std::mem::take(&mut types.labels)
+                            .into_iter()
+                            .map(|(old, ty)| (renamed.get(&old).cloned().unwrap_or(old), ty))
+                            .collect();
+                    }
+                }
+                { let _p = crate::profile::span("src.fn.finish"); ctx.finish(body); }
+                uses.extend(ctx.uses.into_inner());
+                globals.extend(ctx.globals.into_inner());
+                used_partial_globals.extend(ctx.partial_globals.into_inner());
             }
-            ctx.finish(body);
-            uses.extend(ctx.uses.into_inner());
-            globals.extend(ctx.globals.into_inner());
-            used_partial_globals.extend(ctx.partial_globals.into_inner());
+            local_types[index] = inferred;
         }
-        local_types[index] = inferred;
     }
     drop(inference);
     for found in uses {
@@ -634,29 +661,39 @@ fn convert_listing_with_modref(
             }
         }
     }
-    typing::infer(&mut model, &parsed.functions, &mut bodies, &mut helpers, &mut hints);
-    typing::direct_results(&model, &tables, &parsed.functions, &mut bodies, &mut hints);
-    let closures = closures::fold(&parsed, &tables, &model, &mut bodies, &helpers, program);
+    {
+        let _p = crate::profile::span("src.post_typing_closures_derived");
+        typing::infer(&mut model, &parsed.functions, &mut bodies, &mut helpers, &mut hints);
+        typing::direct_results(&model, &tables, &parsed.functions, &mut bodies, &mut hints);
+    }
+    let closures = { let _p = crate::profile::span("src.closures_fold"); closures::fold(&parsed, &tables, &model, &mut bodies, &helpers, program) };
     globals.retain(|slot| !closures.globals.contains(slot));
-    for (index, body) in bodies.iter_mut().enumerate() {
-        let Some(body) = body.as_mut().filter(|body| !has_raw(body)) else { continue };
-        storage.rewrite(body);
-        cleanup::stable_aliases(body, &parsed.functions[index], model.methods[index].role != Role::Static);
-        typing::direct_locals(body);
-    }
-    for helper in &mut helpers {
-        storage.rewrite(&mut helper.body);
-    }
-    let derived = derived::fields(&model, &parsed.functions, &tables, &mut bodies, &mut helpers);
-    for (index, (function, body)) in parsed.functions.iter().zip(&mut bodies).enumerate() {
-        if let Some(body) = body {
-            typing::name_private_parameters(&model, function, index, body, &mut hints);
+    {
+        let _p = crate::profile::span("src.post_storage_aliases");
+        for (index, body) in bodies.iter_mut().enumerate() {
+            let Some(body) = body.as_mut().filter(|body| !has_raw(body)) else { continue };
+            storage.rewrite(body);
+            cleanup::stable_aliases(body, &parsed.functions[index], model.methods[index].role != Role::Static);
+            typing::direct_locals(body);
+        }
+        for helper in &mut helpers {
+            storage.rewrite(&mut helper.body);
         }
     }
-    derived::virtual_parameters(&model, &parsed.functions, &mut bodies, &event_params, &derived, &mut hints);
-    typing::hash_contexts(&model, &tables, &mut bodies, &parsed.functions, &hints);
-    typing::apply_table_parameters(&model, &parsed.functions, &mut bodies, &event_params, &mut hints);
+    let derived = { let _p = crate::profile::span("src.derived_fields"); derived::fields(&model, &parsed.functions, &tables, &mut bodies, &mut helpers) };
+    {
+        let _p = crate::profile::span("src.params_and_hashes");
+        for (index, (function, body)) in parsed.functions.iter().zip(&mut bodies).enumerate() {
+            if let Some(body) = body {
+                typing::name_private_parameters(&model, function, index, body, &mut hints);
+            }
+        }
+        derived::virtual_parameters(&model, &parsed.functions, &mut bodies, &event_params, &derived, &mut hints);
+        typing::hash_contexts(&model, &tables, &mut bodies, &parsed.functions, &hints);
+        typing::apply_table_parameters(&model, &parsed.functions, &mut bodies, &event_params, &mut hints);
+    }
     if program.is_some() {
+        let _p = crate::profile::span("src.types_apply");
         let inference = types::render::Index::new(&model, &tables, &parsed.functions);
         for (index, (body, local)) in bodies.iter_mut().zip(local_types).enumerate() {
             if let (Some(body), Some(local)) = (body, local) {
@@ -720,9 +757,10 @@ fn convert_listing_with_modref(
     }
     let used_widths: globals::Widths =
         used_partial_globals.into_iter().map(|slot| (slot, global_widths[&slot])).collect();
-    let out = emit(&parsed, &tables, &model, members, &stats, &globals, &used_widths, &hints, &closures, &derived);
+    let out = { let _p = crate::profile::span("src.emit"); emit(&parsed, &tables, &model, members, &stats, &globals, &used_widths, &hints, &closures, &derived) };
     stats.names_used = model.names.used();
-    (model::shorten_labels(out), stats)
+    let shortened = { let _p = crate::profile::span("src.shorten_labels"); model::shorten_labels(out) };
+    (shortened, stats)
 }
 
 fn emit(

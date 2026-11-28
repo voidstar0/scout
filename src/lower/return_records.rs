@@ -249,17 +249,20 @@ struct Model {
 pub(crate) fn recover(lines: Vec<String>, definitions: &mut Definitions) -> Vec<String> {
     // This small generated-source recognizer uses ASCII identifier rules. Preserve other
     // spellings verbatim instead of slicing a multi-byte identifier at a byte boundary.
-    if lines.iter().any(|line| !line.is_ascii()) {
-        return lines;
-    }
-    let identifiers: HashSet<_> =
-        lines.iter().flat_map(|l| tokens(l).into_iter().map(|r| l[r].trim_start_matches('@').to_string())).collect();
-    if definitions.name.as_ref().is_some_and(|n| identifiers.contains(n)) {
+    if lines.iter().any(|line| !line.is_ascii())
+        || !lines.iter().any(|line| line.contains("clear_bytes"))
+        || !lines.iter().any(|line| line.contains("return new VmValues("))
+    {
         return lines;
     }
     let Some(model) = (0..lines.len()).find_map(|i| Model::new(&lines, i)) else {
         return lines;
     };
+    let identifiers: HashSet<_> =
+        lines.iter().flat_map(|l| tokens(l).into_iter().map(|r| l[r].trim_start_matches('@').to_string())).collect();
+    if definitions.name.as_ref().is_some_and(|n| identifiers.contains(n)) {
+        return lines;
+    }
     let helper = definitions.name.get_or_insert_with(|| available("ReturnRecords", &identifiers)).clone();
     let layout = Layout { bytes: model.bytes, mutable: model.snapshot.mutable.clone() };
     if !definitions.records.contains_key(&layout) {

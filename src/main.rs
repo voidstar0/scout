@@ -101,13 +101,15 @@ const EXIT_FAILURE: u8 = 2;
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    match run(&cli) {
+    let code = match run(&cli) {
         Ok(code) => code,
         Err(error) => {
             eprintln!("sc-decompiler: {error}");
             ExitCode::from(EXIT_FAILURE)
         }
-    }
+    };
+    scout::profile::report();
+    code
 }
 
 fn run(cli: &Cli) -> Result<ExitCode> {

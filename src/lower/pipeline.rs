@@ -30,28 +30,50 @@ impl<'a> Emitter<'a> {
     /// Run the readable lifting, optimization, idiom-recovery, and structuring pipeline on the
     /// active function body (`self.func.lines`).
     pub(super) fn optimize_function(&mut self, entry_pc: u32) {
-        let native_effects = self.native_output_effects();
+        let _p_fn = crate::profile::span("pipe.optimize_function");
+        let native_effects = {
+            let _p = crate::profile::span("pipe.native_output_effects");
+            self.native_output_effects()
+        };
         let lines = std::mem::take(&mut self.func.lines);
 
         // Stage 1: Lift evaluation stack, separate non-escaping frame storage, propagate copies.
-        let lines = self.lift_and_prepare_flat(lines, &native_effects);
+        let lines = {
+            let _p = crate::profile::span("pipe.1_lift_and_flat");
+            self.lift_and_prepare_flat(lines, &native_effects)
+        };
         if self.flat_only {
             self.func.lines = lines;
             return;
         }
 
         // Stage 2: Scalar replacement of aggregates (stack & frame SROA).
-        let lines = self.recover_stack_sroa(lines, entry_pc, &native_effects);
-        let lines = self.recover_frame_sroa(lines, entry_pc, &native_effects);
+        let lines = {
+            let _p = crate::profile::span("pipe.2a_stack_sroa");
+            self.recover_stack_sroa(lines, entry_pc, &native_effects)
+        };
+        let lines = {
+            let _p = crate::profile::span("pipe.2b_frame_sroa");
+            self.recover_frame_sroa(lines, entry_pc, &native_effects)
+        };
 
         // Stage 3: Value optimization, constant folding, switch recovery & expression simplification.
-        let lines = self.optimize_values(lines, entry_pc);
+        let lines = {
+            let _p = crate::profile::span("pipe.3_optimize_values");
+            self.optimize_values(lines, entry_pc)
+        };
 
         // Stage 4: High-level idiom & aggregate recovery.
-        let lines = self.recover_idioms(lines, entry_pc);
+        let lines = {
+            let _p = crate::profile::span("pipe.4_recover_idioms");
+            self.recover_idioms(lines, entry_pc)
+        };
 
         // Stage 5: Late expression propagation, typed locals & control-flow structuring.
-        self.func.lines = self.structure_and_finalize(lines, entry_pc);
+        self.func.lines = {
+            let _p = crate::profile::span("pipe.5_structure_finalize");
+            self.structure_and_finalize(lines, entry_pc)
+        };
     }
 
     /// Stage 1: Operand-stack lifting, escape-bounded storage separation, and copy propagation/DSE.
@@ -60,21 +82,27 @@ impl<'a> Emitter<'a> {
         lines: Vec<String>,
         native_effects: &[stack_escape::NativeOutputEffect],
     ) -> Vec<String> {
-        let lines = stack_lift::simplify(lines);
-        let lines = expr_simplify::flatten_literal_jump_tables(lines);
-        let lines = if native_effects.is_empty() {
-            stack_escape::recover(lines)
-        } else {
-            stack_escape::recover_with_effects(lines, native_effects)
+        let lines = { let _p = crate::profile::span("pipe.1.stack_lift"); stack_lift::simplify(lines) };
+        let lines = { let _p = crate::profile::span("pipe.1.flatten_jump_tables"); expr_simplify::flatten_literal_jump_tables(lines) };
+        let lines = {
+            let _p = crate::profile::span("pipe.1.stack_escape");
+            if native_effects.is_empty() {
+                stack_escape::recover(lines)
+            } else {
+                stack_escape::recover_with_effects(lines, native_effects)
+            }
         };
-        copy_prop::simplify(frame_escape::recover(lines))
+        let lines = { let _p = crate::profile::span("pipe.1.frame_escape"); frame_escape::recover(lines) };
+        let _p = crate::profile::span("pipe.1.copy_prop");
+        copy_prop::simplify(lines)
     }
 
     /// Stage 3: Jump threading, constant folding, initial object views, and expression simplification.
     fn optimize_values(&mut self, lines: Vec<String>, entry_pc: u32) -> Vec<String> {
-        let hash_bits: HashMap<String, u64> = self.helpers.hash_constants.values().map(|c| c.symbol_bits()).collect();
+        self.sync_hash_bits();
         let lines = if std::env::var_os("SC_NO_VALUE_FLOW").is_none() {
-            let (lines, summary) = jump_threading::recover_with_summary(lines, &hash_bits);
+            let _p = crate::profile::span("pipe.3.jump_threading");
+            let (lines, summary) = jump_threading::recover_with_summary(lines, &self.helpers.hash_bits_cache);
             if std::env::var_os("SC_VALUE_FLOW_STATS").is_some() && summary != jump_threading::Summary::default() {
                 eprintln!("value-flow\t{:08X}\t{:06X}\t{summary:?}", self.context.program.identifier, entry_pc);
             }
@@ -82,44 +110,52 @@ impl<'a> Emitter<'a> {
         } else {
             lines
         };
-        let lines = object_views::recover(const_fold::simplify(lines), &mut self.helpers.object_views);
-        expr_simplify::simplify_with_constants(lines, &hash_bits)
+        let lines = { let _p = crate::profile::span("pipe.3.const_fold"); const_fold::simplify(lines) };
+        let lines = { let _p = crate::profile::span("pipe.3.object_views"); object_views::recover(lines, &mut self.helpers.object_views) };
+        let _p = crate::profile::span("pipe.3.expr_simplify");
+        expr_simplify::simplify_with_constants(lines, &self.helpers.hash_bits_cache)
     }
 
     /// Stage 4: Collections, views, frame-backed records, handle pairs, events, and callbacks.
     fn recover_idioms(&mut self, lines: Vec<String>, entry_pc: u32) -> Vec<String> {
-        let lines = collections::recover(lines, &mut self.helpers.collections);
-        let lines = self.helpers.object_views.simplify_values(lines);
-        let lines = self.helpers.object_views.simplify_bits(lines);
-        let lines = self.helpers.object_views.label_control_masks(lines);
-        let lines = records::recover(lines, &mut self.helpers.records);
-        let lines = scratch_values::recover(lines, &mut self.helpers.scratch_values);
-        let lines = aggregate_scratch::recover(lines, &mut self.helpers.aggregate_scratch);
-        let mut lines = return_records::recover(lines, &mut self.helpers.return_records);
+        let lines = { let _p = crate::profile::span("pipe.4.collections"); collections::recover(lines, &mut self.helpers.collections) };
+        let lines = {
+            let _p = crate::profile::span("pipe.4.obj_views_post");
+            let lines = self.helpers.object_views.simplify_values(lines);
+            let lines = self.helpers.object_views.simplify_bits(lines);
+            self.helpers.object_views.label_control_masks(lines)
+        };
+        let lines = { let _p = crate::profile::span("pipe.4.records"); records::recover(lines, &mut self.helpers.records) };
+        let lines = { let _p = crate::profile::span("pipe.4.scratch_values"); scratch_values::recover(lines, &mut self.helpers.scratch_values) };
+        let lines = { let _p = crate::profile::span("pipe.4.aggregate_scratch"); aggregate_scratch::recover(lines, &mut self.helpers.aggregate_scratch) };
+        let mut lines = { let _p = crate::profile::span("pipe.4.return_records"); return_records::recover(lines, &mut self.helpers.return_records) };
         if self.function_names.get(&entry_pc) == Some(&format!("Inferred_CreateCompoundLoadConfig_{entry_pc:06X}")) {
             lines = self.helpers.return_records.label_compound_load_fields(lines);
         }
         let registry_outputs = self.registry_outputs();
-        let mut lines = registry_records::recover(lines, &mut self.helpers.registry_records, &registry_outputs);
+        let mut lines = { let _p = crate::profile::span("pipe.4.registry_records"); registry_records::recover(lines, &mut self.helpers.registry_records, &registry_outputs) };
         if self.body_hints.get(&entry_pc).is_some_and(|hint| hint.name == "InitializeCompoundFromRegistry") {
             lines = self.helpers.registry_records.label_compound_roles(lines);
         }
         self.register_pair_natives();
-        let mut lines = handle_pairs::recover(lines, &mut self.helpers.handle_pairs);
+        let mut lines = { let _p = crate::profile::span("pipe.4.handle_pairs"); handle_pairs::recover(lines, &mut self.helpers.handle_pairs) };
         if let Some((kind, parameter)) = self.event_view_kind(entry_pc) {
             lines = event_views::recover(lines, &mut self.helpers.event_views, kind, parameter);
         }
-        let lines = self.name_placement_outputs(lines);
-        let view_handles = self.helpers.object_views.immutable_handles(&lines);
-        let lines = callbacks::recover(
-            lines,
-            &mut self.helpers.callbacks,
-            self.context.program.identifier,
-            &self.function_names,
-            &view_handles,
-        );
-        let lines = callbacks::name_roles(lines);
-        let lines = const_fold::simplify_bit_tests(lines);
+        let lines = { let _p = crate::profile::span("pipe.4.placement_outputs"); self.name_placement_outputs(lines) };
+        let lines = {
+            let _p = crate::profile::span("pipe.4.callbacks");
+            let view_handles = self.helpers.object_views.immutable_handles(&lines);
+            let lines = callbacks::recover(
+                lines,
+                &mut self.helpers.callbacks,
+                self.context.program.identifier,
+                &self.function_names,
+                &view_handles,
+            );
+            callbacks::name_roles(lines)
+        };
+        let lines = { let _p = crate::profile::span("pipe.4.bit_tests"); const_fold::simplify_bit_tests(lines) };
         let lines = self.name_researched_locals(entry_pc, lines);
         let lines = self.format_native_float_literals(lines);
         let lines = self.helpers.object_views.simplify_slot_stores(lines);
@@ -139,11 +175,12 @@ impl<'a> Emitter<'a> {
 
     /// Stage 5: Forward substitution of single-use temporaries, typed locals, and late structuring.
     fn structure_and_finalize(&self, lines: Vec<String>, entry_pc: u32) -> Vec<String> {
-        let lines = expr_prop::recover(lines);
-        let lines = typed_locals::recover(lines);
-        let lines = frame_sroa::simplify_low_reads(lines);
-        let lines = late_structure::recover(lines);
+        let lines = { let _p = crate::profile::span("pipe.5.expr_prop"); expr_prop::recover(lines) };
+        let lines = { let _p = crate::profile::span("pipe.5.typed_locals"); typed_locals::recover(lines) };
+        let lines = { let _p = crate::profile::span("pipe.5.frame_sroa_low"); frame_sroa::simplify_low_reads(lines) };
+        let lines = { let _p = crate::profile::span("pipe.5.late_structure"); late_structure::recover(lines) };
         if std::env::var_os("SC_NO_LATE_CONTROL").is_none() {
+            let _p = crate::profile::span("pipe.5.late_control");
             let (lines, summary) = late_control::recover_with_summary(lines);
             if std::env::var_os("SC_LATE_CONTROL_STATS").is_some() {
                 eprintln!("late-control\t{:08X}\t{:06X}\t{summary:?}", self.context.program.identifier, entry_pc);
@@ -156,7 +193,8 @@ impl<'a> Emitter<'a> {
     /// Whole-script readable presentation passes run after every function has been lowered.
     pub(super) fn finish_script(&mut self, functions: &mut [Vec<String>]) {
         if std::env::var_os("SC_NO_PARAM_VIEWS").is_none() {
-            let facts = self.param_view_facts();
+            let _p = crate::profile::span("pipe.finish.param_views");
+            let facts = { let _p = crate::profile::span("pipe.finish.param_view_facts"); self.param_view_facts() };
             let summary = param_views::recover(
                 functions,
                 &facts,
@@ -169,6 +207,7 @@ impl<'a> Emitter<'a> {
         }
         // Must stay last: it replaces the raw VM call text that earlier passes match.
         if std::env::var_os("SC_NO_PRESENTATION").is_none() {
+            let _p = crate::profile::span("pipe.finish.presentation");
             for lines in functions.iter_mut() {
                 *lines = callbacks::name_bound_delegates(std::mem::take(lines));
             }
@@ -177,7 +216,8 @@ impl<'a> Emitter<'a> {
     }
 
     /// Interprocedural Mod/Ref oracle for the SROA passes. `SC_NO_MODREF` disables it.
-    fn callee_oracle(&self) -> Option<modref::Oracle<'a>> {
+    fn callee_oracle(&self) -> Option<modref::Oracle<'_>> {
+        let _p = crate::profile::span("pipe.2.callee_oracle");
         if std::env::var_os("SC_NO_MODREF").is_some() {
             return None;
         }
@@ -186,8 +226,8 @@ impl<'a> Emitter<'a> {
                 self.context.program,
                 self.context.symbols,
                 self.context.dependencies,
-                self.local_names.clone(),
-                self.native_modref_names(),
+                &self.local_names,
+                &self.helpers.native_modref_cache,
             )
             .assuming(self.assumptions),
         )
@@ -206,6 +246,7 @@ impl<'a> Emitter<'a> {
         }
         stack_sroa::set_survey_context(self.context.program.identifier, entry_pc);
         let mut definitions = stack_sroa::Definitions::default();
+        self.sync_native_modref();
         let oracle = self.callee_oracle();
         let (cells, mut outcome) = stack_sroa::recover_with_effects(
             lines.clone(),
@@ -240,6 +281,7 @@ impl<'a> Emitter<'a> {
             return lines;
         }
         let mut definitions = stack_sroa::Definitions::default();
+        self.sync_native_modref();
         let oracle = self.callee_oracle();
         let (cells, mut outcomes) = frame_sroa::recover(
             lines.clone(),
@@ -282,11 +324,71 @@ impl<'a> Emitter<'a> {
     /// Line counts rewritten by each array-form adapter (records, aggregate scratch, return records,
     /// registry records). Kept in sync with `recover_idioms`.
     fn array_form_adapter_changes(&mut self, lines: Vec<String>, entry_pc: u32) -> [usize; 4] {
+        let _p = crate::profile::span("pipe.2.array_form_adapter");
+        // Fast syntactic precondition: none of the four array-form adapters (records,
+        // aggregate_scratch, return_records, registry_records) can match without at least one of
+        // these markers, and none of the preliminary passes below introduce them.
+        let mut has_locals = false;
+        let mut has_stack = false;
+        let mut has_any_array = false;
+        let mut has_clear_bytes_addr = false;
+        let mut has_clear_24_40 = false;
+        let mut has_return_values = false;
+        let mut has_zero_slots_2 = false;
+        let mut has_copy_bytes = false;
+        let mut maybe_adapted = false;
+        for line in &lines {
+            let trimmed = line.trim_end();
+            if line.contains("Array.Copy(stack,") && trimmed.ends_with(", 5);") {
+                maybe_adapted = true;
+                break;
+            }
+            if line.contains("VmValue[] ") {
+                has_any_array = true;
+                if line.contains("VmValue[] locals = new VmValue[") {
+                    has_locals = true;
+                } else if line.contains("VmValue[] stack = new VmValue[") {
+                    has_stack = true;
+                }
+            }
+            if line.contains("Vm.Intrinsic(\"clear_bytes\", 0, Vm.Address(") {
+                has_clear_bytes_addr = true;
+                if trimmed.ends_with(", 24);") || trimmed.ends_with(", 40);") {
+                    has_clear_24_40 = true;
+                }
+            }
+            if line.contains("return new VmValues(") {
+                has_return_values = true;
+            }
+            if line.contains("zero_slots(2)") {
+                has_zero_slots_2 = true;
+            }
+            if line.contains("\"copy_bytes\"") {
+                has_copy_bytes = true;
+            }
+            if (has_any_array && has_clear_bytes_addr && (has_clear_24_40 || has_return_values))
+                || (has_zero_slots_2 && has_copy_bytes)
+            {
+                maybe_adapted = true;
+                break;
+            }
+        }
+        if !maybe_adapted && has_locals && has_stack {
+            let registry_outputs = self.registry_outputs();
+            if !registry_outputs.is_empty()
+                && lines.iter().any(|l| registry_outputs.iter().any(|o| l.contains(o.qualified_name())))
+            {
+                maybe_adapted = true;
+            }
+        }
+        if !maybe_adapted {
+            return [0; 4];
+        }
+        self.sync_hash_bits();
         let mut saved_views = std::mem::take(&mut self.helpers.object_views);
-        let constants = self.helpers.hash_constants.values().map(|c| c.symbol_bits()).collect();
         let mut probe = object_views::Definitions::default();
         let lines = object_views::recover(const_fold::simplify(lines), &mut probe);
-        let lines = expr_simplify::simplify_with_constants(lines, &constants);
+        let lines = expr_simplify::simplify_with_constants(lines, &self.helpers.hash_bits_cache);
         let lines = collections::recover(lines, &mut collections::Definitions::default());
         let lines = probe.simplify_values(lines);
         let lines = probe.simplify_bits(lines);

@@ -199,24 +199,44 @@ fn discarded_copy_candidates(lines: &[String]) -> std::collections::HashSet<Stri
     }) {
         return std::collections::HashSet::new();
     }
+    // Compute array stability once per backing array ("locals" / "stack") instead of per alias.
+    let mut array_info: HashMap<&str, (usize, usize, bool)> = HashMap::new();
+    for &(array, declaration, size) in &arrays {
+        array_info
+            .entry(array)
+            .and_modify(|entry| entry.2 = false)
+            .or_insert((declaration, size, true));
+    }
+    if !aliases.is_empty() && array_info.values().any(|&(_, _, unique)| unique) {
+        for (line_index, line) in lines.iter().enumerate() {
+            if aliases.contains_key(&line_index) {
+                continue;
+            }
+            if !line.contains("locals") && !line.contains("stack") {
+                continue;
+            }
+            for r in tokens(line) {
+                let word = &line[r.clone()];
+                if let Some((declaration, _, stable)) = array_info.get_mut(word) {
+                    if *stable
+                        && line_index != *declaration
+                        && !line[r.end..].starts_with('[')
+                        && !line[..r.start].ends_with("Vm.Address(")
+                    {
+                        *stable = false;
+                    }
+                }
+            }
+        }
+    }
     for (&at, &(name, array, index)) in &aliases {
-        let matching: Vec<_> = arrays.iter().filter(|(candidate, _, _)| *candidate == array).collect();
-        if matching.len() != 1 {
+        let Some(&(declaration, size, stable)) = array_info.get(array) else {
+            continue;
+        };
+        if !stable || declaration >= at || index >= size {
             continue;
         }
-        let (_, declaration, size) = *matching[0];
-        if declaration >= at || index >= size {
-            continue;
-        }
-        let stable = lines.iter().enumerate().all(|(line_index, line)| {
-            tokens(line).iter().filter(|r| &line[(*r).clone()] == array).all(|r| {
-                line_index == declaration
-                    || aliases.contains_key(&line_index)
-                    || line[r.end..].starts_with('[')
-                    || line[..r.start].ends_with("Vm.Address(")
-            })
-        });
-        if stable && declarations.get(name) == Some(&1) {
+        if declarations.get(name) == Some(&1) {
             candidates.insert(name.to_owned());
         }
     }
@@ -329,20 +349,37 @@ pub(super) fn simplify_with_constants(mut lines: Vec<String>, constants: &HashMa
             true
         }
     });
-    for (declaration, name) in [
-        ("VmValue[] stack =", "stack"),
-        ("int sp =", "sp"),
-        ("VmValue[] locals =", "locals"),
-        ("VmValue[] parameters =", "parameters"),
-    ] {
-        let count = output
-            .iter()
-            .flat_map(|line| tokens(line).into_iter().map(move |r| &line[r]))
-            .filter(|token| *token == name)
-            .count();
-        if count == 1 {
-            output.retain(|line| !line.trim().starts_with(declaration));
+    // Count stack/sp/locals/parameters in a single pass instead of four full tokenizations.
+    let mut special = [0usize; 4];
+    for line in &output {
+        if !line.contains("stack") && !line.contains("sp") && !line.contains("locals") && !line.contains("parameters") {
+            continue;
         }
+        for r in tokens(line) {
+            match &line[r] {
+                "stack" => special[0] += 1,
+                "sp" => special[1] += 1,
+                "locals" => special[2] += 1,
+                "parameters" => special[3] += 1,
+                _ => {}
+            }
+        }
+    }
+    let drop_decls: Vec<&str> = [
+        ("VmValue[] stack =", 0),
+        ("int sp =", 1),
+        ("VmValue[] locals =", 2),
+        ("VmValue[] parameters =", 3),
+    ]
+    .into_iter()
+    .filter(|&(_, idx)| special[idx] == 1)
+    .map(|(decl, _)| decl)
+    .collect();
+    if !drop_decls.is_empty() {
+        output.retain(|line| {
+            let trimmed = line.trim();
+            !drop_decls.iter().any(|decl| trimmed.starts_with(decl))
+        });
     }
     // Remove a redundant fallthrough trap after an unconditional return.
     let mut previous_return = false;

@@ -126,6 +126,9 @@ fn usable(function: &Function, lines: &[String]) -> bool {
 /// Every non-member occurrence of the name reads the parameter's value.
 fn read_only(name: &str, lines: &[String]) -> bool {
     for line in lines {
+        if !line.contains(name) {
+            continue;
+        }
         let spans = tokens(line);
         for (index, span) in spans.iter().enumerate() {
             if &line[span.clone()] != name {
@@ -182,17 +185,24 @@ fn local_views(lines: &[String], views: &object_views::Definitions) -> HashMap<S
     result
 }
 
-fn scan(functions: &[Vec<String>], parsed: &[Option<Function>], program: u32) -> Sites {
+fn scan(functions: &[Vec<String>], parsed: &[Option<Function>], program: u32) -> (Sites, HashSet<String>) {
     let names: HashMap<&str, usize> =
         parsed.iter().enumerate().filter_map(|(i, f)| f.as_ref().map(|f| (f.name.as_str(), i))).collect();
     let mut sites = Sites::default();
+    let mut identifiers: HashSet<String> = HashSet::new();
     for (caller, lines) in functions.iter().enumerate() {
         let skip = parsed[caller].as_ref().map(|f| f.signature);
         for (at, line) in lines.iter().enumerate() {
+            let spans = tokens(line);
+            for span in &spans {
+                let ident = line[span.clone()].trim_start_matches('@');
+                if !identifiers.contains(ident) {
+                    identifiers.insert(ident.to_owned());
+                }
+            }
             if Some(at) == skip {
                 continue;
             }
-            let spans = tokens(line);
             for (index, span) in spans.iter().enumerate() {
                 let token = &line[span.clone()];
                 let arguments = || {
@@ -232,7 +242,7 @@ fn scan(functions: &[Vec<String>], parsed: &[Option<Function>], program: u32) ->
             }
         }
     }
-    sites
+    (sites, identifiers)
 }
 
 /// `x`, or the exact cast `((VmValue)x)` object views write for a whole view value.
@@ -470,6 +480,11 @@ fn has_access(function: &Function, lines: &[String], parameter: &str) -> bool {
     let scope =
         Scope { params: &params, locals: &locals, values: &names, returns_value: false, local_functions: &names };
     lines[body(function, lines)].iter().any(|line| {
+        if !line.contains(parameter)
+            || (!line.contains("load_") && !line.contains("store_") && !line.contains("byte_offset"))
+        {
+            return false;
+        }
         let spans = tokens(line);
         (0..spans.len()).any(|index| access_at(line, &spans, index, &scope).is_some())
     })
@@ -477,6 +492,9 @@ fn has_access(function: &Function, lines: &[String], parameter: &str) -> bool {
 
 fn declares(lines: &[String], name: &str) -> bool {
     lines.iter().any(|line| {
+        if !line.contains(name) {
+            return false;
+        }
         let spans = tokens(line);
         spans.windows(2).any(|w| {
             line[w[1].clone()].trim_start_matches('@') == name
@@ -588,12 +606,15 @@ pub(crate) fn recover(
         function.eligible =
             function.params.iter().map(|name| function.usable && read_only(name, &lines[range.clone()])).collect();
     }
-    let sites = scan(functions, &parsed, facts.program);
-    let identifiers: HashSet<String> = functions
-        .iter()
-        .flatten()
-        .flat_map(|line| tokens(line).into_iter().map(move |r| line[r].trim_start_matches('@').to_owned()))
-        .collect();
+    let (sites, identifiers) = scan(functions, &parsed, facts.program);
+    let mut calls_by_callee: Vec<Vec<usize>> = vec![Vec::new(); parsed.len()];
+    for (idx, site) in sites.calls.iter().enumerate() {
+        calls_by_callee[site.callee].push(idx);
+    }
+    let mut binds_by_callee: Vec<Vec<usize>> = vec![Vec::new(); parsed.len()];
+    for (idx, site) in sites.binds.iter().enumerate() {
+        binds_by_callee[site.callee].push(idx);
+    }
     let pc_of = |index: usize| parsed[index].as_ref().map(|f| f.pc);
     let fact = |index: usize| pc_of(index).and_then(|pc| facts.functions.get(&pc));
 
@@ -605,12 +626,12 @@ pub(crate) fn recover(
         if !fact.closed || fact.virtual_method || sites.raw.contains(&function.pc) || sites.escaped.contains(&index) {
             continue;
         }
-        let calls: Vec<_> = sites.calls.iter().filter(|site| site.callee == index).collect();
-        let binds = sites.binds.iter().filter(|site| site.callee == index).count();
-        let callers: BTreeSet<u32> = calls.iter().filter_map(|site| pc_of(site.caller)).collect();
-        if fact.handle_sites > 0 && fact.direct_callers.is_empty() && calls.is_empty() && binds == fact.handle_sites {
+        let call_indices = &calls_by_callee[index];
+        let binds = binds_by_callee[index].len();
+        let callers: BTreeSet<u32> = call_indices.iter().filter_map(|&i| pc_of(sites.calls[i].caller)).collect();
+        if fact.handle_sites > 0 && fact.direct_callers.is_empty() && call_indices.is_empty() && binds == fact.handle_sites {
             closures.insert(index);
-        } else if fact.handle_sites == 0 && binds == 0 && !calls.is_empty() && callers == fact.direct_callers {
+        } else if fact.handle_sites == 0 && binds == 0 && !call_indices.is_empty() && callers == fact.direct_callers {
             helpers.insert(index);
         }
     }
@@ -634,14 +655,21 @@ pub(crate) fn recover(
         for (index, function) in parsed.iter().enumerate() {
             let Some(function) = function else { continue };
             let arguments: Vec<(usize, Option<&[String]>)> = if closures.contains(&index) {
-                sites
-                    .binds
+                binds_by_callee[index]
                     .iter()
-                    .filter(|site| site.callee == index)
-                    .map(|site| (site.binder, site.arg.as_ref().map(std::slice::from_ref)))
+                    .map(|&i| {
+                        let site = &sites.binds[i];
+                        (site.binder, site.arg.as_ref().map(std::slice::from_ref))
+                    })
                     .collect()
             } else if helpers.contains(&index) {
-                sites.calls.iter().filter(|site| site.callee == index).map(|s| (s.caller, s.args.as_deref())).collect()
+                calls_by_callee[index]
+                    .iter()
+                    .map(|&i| {
+                        let site = &sites.calls[i];
+                        (site.caller, site.args.as_deref())
+                    })
+                    .collect()
             } else {
                 continue;
             };

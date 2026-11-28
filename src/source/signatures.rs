@@ -58,6 +58,27 @@ pub fn infer(functions: &[Function], model: &Model, tables: &Tables, bodies: &mu
         let hash = super::names::hex(&info.hash, None)?;
         (hash != 0).then_some((Family::Native(hash), info.scalar))
     };
+    // Precompute every ancestor type and implemented interface of all local classes in O(C)
+    // so external-wrapper checks run in O(1) per call site instead of scanning `model.classes`.
+    let mut local_hierarchy: HashSet<TypeId> = HashSet::new();
+    for class in &model.classes {
+        let mut cur = class.id;
+        for _ in 0..64 {
+            if !local_hierarchy.insert(cur) {
+                break;
+            }
+            let Some(meta) = model.meta(cur) else { break };
+            let crate::roles::TypeRef::Script(parent) = meta.parent else { break };
+            cur = parent;
+        }
+        if let Some(meta) = model.meta(class.id) {
+            for map in &meta.interfaces {
+                if let crate::roles::TypeRef::Script(interface) = map.interface {
+                    local_hierarchy.insert(interface);
+                }
+            }
+        }
+    }
     let method = |callee: &str| {
         if let Some((family, _)) = native(callee) {
             return Some(family);
@@ -73,12 +94,7 @@ pub fn infer(functions: &[Function], model: &Model, tables: &Tables, bodies: &mu
         }
         // A wrapper whose implementation is outside this listing can expose a
         // truth projection, provided no local declaration needs a matching signature.
-        if model.classes.iter().any(|class| {
-            model.derives(class.id, declaring)
-                || model.meta(class.id).is_some_and(|meta| {
-                    meta.interfaces.iter().any(|map| map.interface == crate::roles::TypeRef::Script(declaring))
-                })
-        }) {
+        if local_hierarchy.contains(&declaring) {
             return None;
         }
         Some(Family::External(declaring, info.slot))

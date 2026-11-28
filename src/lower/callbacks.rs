@@ -116,6 +116,9 @@ pub(crate) fn recover(
     static FUNCTION: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"^VmValue (v_[A-Za-z0-9_]+) = Vm\.Function\(0x([0-9A-Fa-f]+)U, 0x([0-9A-Fa-f]+)\);$").unwrap()
     });
+    if !lines.iter().any(|l| l.contains("Vm.Function(")) {
+        return lines;
+    }
     let mut reserved: HashSet<_> = lines.iter().flat_map(|l| tokens(l).into_iter().map(|r| l[r].to_owned())).collect();
     let mut owner = "Callbacks".to_owned();
     let mut suffix = 2;
@@ -128,6 +131,9 @@ pub(crate) fn recover(
     let mut at = 0;
     while at < lines.len() {
         let candidate = (|| {
+            if !lines[at].contains("Vm.Function(") {
+                return None;
+            }
             let captures = FUNCTION.captures(lines[at].trim())?;
             let function_var = &captures[1];
             let target_program = u32::from_str_radix(&captures[2], 16).ok()?;
@@ -182,6 +188,9 @@ pub(crate) fn name_bound_delegates(mut lines: Vec<String>) -> Vec<String> {
         LazyLock::new(|| Regex::new(r"^VmValue (factory[0-9]*) = Callbacks[0-9]*\.Bind_([A-Za-z0-9_]+)\(").unwrap());
     let mut candidates = Vec::new();
     for line in &lines {
+        if !line.contains("Callbacks") {
+            continue;
+        }
         let Some(captures) = BINDING.captures(line.trim()) else { continue };
         let (name, target) = (captures[1].to_owned(), &captures[2]);
         let registered = lines.iter().any(|other| {
@@ -240,10 +249,12 @@ pub(crate) fn name_roles(mut lines: Vec<String>) -> Vec<String> {
         }
     };
     for line in &lines {
-        if let Some(c) = BINDING.captures(line.trim()) {
-            add(&c[1], "factory");
-            let target = c[2].strip_prefix("((VmValue)").and_then(|s| s.strip_suffix(')')).unwrap_or(&c[2]);
-            add(target, "callbackContext");
+        if line.contains("Callbacks") {
+            if let Some(c) = BINDING.captures(line.trim()) {
+                add(&c[1], "factory");
+                let target = c[2].strip_prefix("((VmValue)").and_then(|s| s.strip_suffix(')')).unwrap_or(&c[2]);
+                add(target, "callbackContext");
+            }
         }
         if line.trim().starts_with("Dispatchers.Inferred_RegisterParticipant(") {
             if let Some(c) = PARTICIPANT.captures(line.trim()) {
@@ -252,6 +263,9 @@ pub(crate) fn name_roles(mut lines: Vec<String>) -> Vec<String> {
                 }
             }
         }
+    }
+    if roles.is_empty() {
+        return lines;
     }
     let mut reserved: HashSet<_> = lines.iter().flat_map(|l| tokens(l).into_iter().map(|r| l[r].to_owned())).collect();
     let mut replacements = HashMap::new();
@@ -275,6 +289,9 @@ pub(crate) fn name_roles(mut lines: Vec<String>) -> Vec<String> {
             suffix += 1;
         }
         replacements.insert(name.to_owned(), replacement);
+    }
+    if replacements.is_empty() {
+        return lines;
     }
     for line in &mut lines {
         let original = line.clone();

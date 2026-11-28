@@ -23,6 +23,9 @@ impl NativeOutput {
         }
         Some(Self { qualified_name, arity, output_index, byte_count })
     }
+    pub(crate) fn qualified_name(&self) -> &str {
+        &self.qualified_name
+    }
 }
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct Field {
@@ -232,12 +235,16 @@ struct Model {
 
 /// Late recovery; unknown output signatures or any unaccounted storage use preserve the input.
 pub(crate) fn recover(lines: Vec<String>, definitions: &mut Definitions, outputs: &[NativeOutput]) -> Vec<String> {
+    if outputs.is_empty() {
+        return lines;
+    }
     recover_inner(&lines, definitions, outputs).unwrap_or(lines)
 }
 fn recover_inner(lines: &[String], definitions: &mut Definitions, outputs: &[NativeOutput]) -> Option<Vec<String>> {
     if lines.iter().any(|line| !line.is_ascii()) {
         return None;
     }
+    let model = Model::new(lines, outputs)?;
     let identifiers: HashSet<_> = lines
         .iter()
         .flat_map(|line| tokens(line).into_iter().map(|r| line[r].trim_start_matches('@').to_string()))
@@ -245,7 +252,6 @@ fn recover_inner(lines: &[String], definitions: &mut Definitions, outputs: &[Nat
     if definitions.name.as_ref().is_some_and(|name| identifiers.contains(name)) {
         return None;
     }
-    let model = Model::new(lines, outputs)?;
     let first = &model.transactions[0];
     let bytes = first.count * 8;
     let helper = definitions.name.clone().unwrap_or_else(|| available("FixedBuffers", &identifiers));

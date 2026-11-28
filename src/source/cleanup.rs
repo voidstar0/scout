@@ -518,19 +518,48 @@ fn hash_array_values(block: &[Stmt]) -> Option<Vec<(Option<String>, Expr)>> {
 /// `T x = default; ... x = e;` with no use of `x` before the assignment, both in one statement
 /// list: the declaration moves to the assignment.
 fn late_declarations(block: &mut Vec<Stmt>) {
-    let mut i = 0;
-    while i < block.len() {
+    let mut default_decls: HashSet<String> = HashSet::new();
+    for stmt in block.iter() {
+        if let Stmt::Local { name, init: Some(init), by_ref: false, .. } = stmt {
+            if init.is_name("default") {
+                default_decls.insert(name.clone());
+            }
+        }
+    }
+    if default_decls.is_empty() {
+        return;
+    }
+    let mut uses: HashMap<String, Vec<usize>> = HashMap::with_capacity(default_decls.len());
+    for (j, stmt) in block.iter().enumerate() {
+        walk_exprs(std::slice::from_ref(stmt), &mut |expr| {
+            if let Expr::Name(name) = expr {
+                if default_decls.contains(name) {
+                    let list = uses.entry(name.clone()).or_default();
+                    if list.last() != Some(&j) {
+                        list.push(j);
+                    }
+                }
+            }
+        });
+    }
+    let n = block.len();
+    let mut dead = vec![false; n];
+    let mut replaced_var: Vec<Option<String>> = vec![None; n];
+    let mut any_dead = false;
+    for i in 0..n {
+        if dead[i] {
+            continue;
+        }
         let variable = match &block[i] {
             Stmt::Local { name, init: Some(init), by_ref: false, .. } if init.is_name("default") => name.clone(),
-            _ => {
-                i += 1;
-                continue;
-            }
+            _ => continue,
         };
-        let first = (i + 1..block.len()).find(|&j| {
-            let mut found = false;
-            walk_exprs(std::slice::from_ref(&block[j]), &mut |expr| found |= expr.is_name(&variable));
-            found
+        let first = uses.get(&variable).and_then(|list| {
+            let pos = list.partition_point(|&u| u <= i);
+            list[pos..]
+                .iter()
+                .copied()
+                .find(|&j| !dead[j] && replaced_var[j].as_deref() != Some(variable.as_str()))
         });
         let assigned = first.and_then(|j| match &block[j] {
             Stmt::Expr(Expr::Assign(op, target, value))
@@ -550,15 +579,29 @@ fn late_declarations(block: &mut Vec<Stmt>) {
         });
         match (first, assigned) {
             (Some(_), Some((j, value))) => {
-                let Stmt::Local { ty, name, .. } = block.remove(i) else { unreachable!() };
-                block[j - 1] = Stmt::Local { ty, name, init: Some(value), by_ref: false };
+                let Stmt::Local { ty, name, .. } = std::mem::replace(&mut block[i], Stmt::Break) else {
+                    unreachable!()
+                };
+                dead[i] = true;
+                any_dead = true;
+                block[j] = Stmt::Local { ty, name, init: Some(value), by_ref: false };
+                replaced_var[j] = Some(variable);
             }
             (None, _) => {
                 // Never referred to in this list: nested uses would be found by the walk above.
-                block.remove(i);
+                dead[i] = true;
+                any_dead = true;
             }
-            _ => i += 1,
+            _ => {}
         }
+    }
+    if any_dead {
+        let mut idx = 0;
+        block.retain(|_| {
+            let keep = !dead[idx];
+            idx += 1;
+            keep
+        });
     }
 }
 
@@ -886,7 +929,6 @@ fn inert(stmt: &Stmt, init: &Expr, memory: &HashSet<String>) -> bool {
 /// Substitute generated single-use temporaries into the statement that uses them when that
 /// cannot change the order of any read relative to a write or call.
 fn inline_temporaries(body: &mut Vec<Stmt>) {
-    let memory = memory_names(body);
     // Count uses once per function; a temporary is declared once.
     let mut counts: HashMap<String, usize> = HashMap::new();
     walk_exprs(body, &mut |expr| {
@@ -896,11 +938,37 @@ fn inline_temporaries(body: &mut Vec<Stmt>) {
             }
         }
     });
+    if !counts.values().any(|&c| c == 1) {
+        return;
+    }
+    let memory = memory_names(body);
     let blocked = addressed_names(body);
     walk_blocks_mut(body, &mut |block| {
-        let mut i = 0;
-        while i < block.len() {
-            let candidate = match &block[i] {
+        let n = block.len();
+        if n < 2 {
+            return;
+        }
+        // Index the unique statement using each single-use temporary within this block.
+        let mut use_stmt: HashMap<String, usize> = HashMap::new();
+        for (k, stmt) in block.iter().enumerate() {
+            walk_exprs(std::slice::from_ref(stmt), &mut |expr| {
+                if let Expr::Name(text) = expr {
+                    if counts.get(text) == Some(&1) && !blocked.contains(text) {
+                        use_stmt.insert(text.clone(), k);
+                    }
+                }
+            });
+        }
+        if use_stmt.is_empty() {
+            return;
+        }
+        let mut prev: Vec<usize> = (0..n).map(|i| if i == 0 { usize::MAX } else { i - 1 }).collect();
+        let mut next: Vec<usize> = (0..n).map(|i| if i + 1 < n { i + 1 } else { usize::MAX }).collect();
+        let mut dead = vec![false; n];
+        let mut any_dead = false;
+        let mut cur = 0usize;
+        while cur != usize::MAX {
+            let candidate = match &block[cur] {
                 Stmt::Local { ty, name, init: Some(init), by_ref: false }
                     if counts.get(name) == Some(&1)
                         && !blocked.contains(name)
@@ -912,29 +980,32 @@ fn inline_temporaries(body: &mut Vec<Stmt>) {
                 _ => None,
             };
             let Some((variable, init)) = candidate else {
-                i += 1;
+                cur = next[cur];
                 continue;
             };
+            let Some(&j) = use_stmt.get(&variable) else {
+                cur = next[cur];
+                continue;
+            };
+            if j <= cur || dead[j] {
+                cur = next[cur];
+                continue;
+            }
             let own = effect(&init, &memory);
             // The use must be in a later statement of this block, reached over inert statements.
-            let mut j = i + 1;
-            let mut target = None;
-            while j < block.len() {
-                let mut found = false;
-                walk_exprs(std::slice::from_ref(&block[j]), &mut |expr| found |= expr.is_name(&variable));
-                if found {
-                    target = Some(j);
+            let mut reachable = true;
+            let mut k = next[cur];
+            while k != usize::MAX && k != j {
+                if own == Effect::Impure || !inert(&block[k], &init, &memory) {
+                    reachable = false;
                     break;
                 }
-                if own == Effect::Impure || !inert(&block[j], &init, &memory) {
-                    break;
-                }
-                j += 1;
+                k = next[k];
             }
-            let Some(j) = target else {
-                i += 1;
+            if !reachable || k != j {
+                cur = next[cur];
                 continue;
-            };
+            }
             let allowed = match once(&mut block[j]) {
                 Some(expr) => match search(expr, &variable, &memory, Effect::Constant) {
                     Search::Found(before) => match own {
@@ -946,9 +1017,17 @@ fn inline_temporaries(body: &mut Vec<Stmt>) {
                 None => false,
             };
             if !allowed {
-                i += 1;
+                cur = next[cur];
                 continue;
             }
+            // Any single-use temporaries inside `init` now have their unique use in `block[j]`.
+            init.walk(&mut |e| {
+                if let Expr::Name(n) = e {
+                    if let Some(slot) = use_stmt.get_mut(n) {
+                        *slot = j;
+                    }
+                }
+            });
             if let Some(expr) = once(&mut block[j]) {
                 expr.walk_mut(&mut |e| {
                     if e.is_name(&variable) {
@@ -956,9 +1035,26 @@ fn inline_temporaries(body: &mut Vec<Stmt>) {
                     }
                 });
             }
-            block.remove(i);
-            // Re-examine from the previous statement: it may now be inlinable too.
-            i = i.saturating_sub(1);
+            dead[cur] = true;
+            any_dead = true;
+            let p = prev[cur];
+            let nx = next[cur];
+            if p != usize::MAX {
+                next[p] = nx;
+            }
+            if nx != usize::MAX {
+                prev[nx] = p;
+            }
+            // Re-examine from the previous live statement: it may now be inlinable too.
+            cur = if p != usize::MAX { p } else { nx };
+        }
+        if any_dead {
+            let mut idx = 0;
+            block.retain(|_| {
+                let keep = !dead[idx];
+                idx += 1;
+                keep
+            });
         }
     });
 }
@@ -988,17 +1084,19 @@ pub(super) fn initializers(block: &mut Vec<Stmt>) {
             }
         };
         let mut fields: Vec<(Option<String>, Expr)> = Vec::new();
-        while i + 1 < block.len() {
-            let Stmt::Expr(Expr::Assign(op, target, value)) = &block[i + 1] else { break };
+        let mut end = i + 1;
+        while end < block.len() {
+            let Stmt::Expr(Expr::Assign(op, target, value)) = &block[end] else { break };
             let Expr::Member(object, field) = &**target else { break };
             if op != "=" || !object.is_name(&variable) || mentions(value, &variable) || !occupied.insert(field.clone())
             {
                 break;
             }
             fields.push((Some(field.clone()), (**value).clone()));
-            block.remove(i + 1);
+            end += 1;
         }
         if !fields.is_empty() {
+            block.drain(i + 1..end);
             if let Stmt::Local { init: Some(Expr::New { init, .. }), .. } = &mut block[i] {
                 match init {
                     Some(existing) => existing.extend(fields),
@@ -1108,44 +1206,73 @@ fn aggregates(body: &mut Vec<Stmt>) {
         }
     }
     visit(body, &mut candidates);
-    let blocked = addressed_names(body);
-    for variable in candidates {
-        let total = uses_in(body, &variable);
-        if total < 2 || blocked.contains(&variable) {
-            continue;
-        }
-        // Every use must be `v[k]`, forming one run 0..total in one argument list.
-        let mut runs = 0;
-        walk_exprs(body, &mut |expr| {
-            let Expr::Call(_, args) = expr else { return };
-            for start in 0..args.len() {
-                let run = (0..total).all(|k| {
-                    matches!(args.get(start + k), Some(Expr::Index(object, index))
-                        if object.is_name(&variable) && index.len() == 1 && constant_value(&index[0]) == Some(k as i64))
-                });
-                if run {
-                    runs += 1;
-                }
-            }
-        });
-        if runs != 1 {
-            continue;
-        }
-        walk_exprs_mut(body, &mut |expr| {
-            let Expr::Call(_, args) = expr else { return };
-            for start in 0..args.len() {
-                let run = (0..total).all(|k| {
-                    matches!(args.get(start + k), Some(Expr::Index(object, index))
-                        if object.is_name(&variable) && index.len() == 1 && constant_value(&index[0]) == Some(k as i64))
-                });
-                if run {
-                    args.drain(start + 1..start + total);
-                    args[start] = name(&variable);
-                    break;
-                }
-            }
-        });
+    if candidates.is_empty() {
+        return;
     }
+    let blocked = addressed_names(body);
+    let uses = super::fold::name_uses(body);
+    let mut totals: HashMap<String, usize> = HashMap::new();
+    for variable in candidates {
+        let total = uses.get(&variable).copied().unwrap_or(0);
+        if total >= 2 && !blocked.contains(&variable) {
+            totals.insert(variable, total);
+        }
+    }
+    if totals.is_empty() {
+        return;
+    }
+    // Every use must be `v[k]`, forming one run 0..total in one argument list.
+    let mut runs: HashMap<String, usize> = HashMap::new();
+    walk_exprs(body, &mut |expr| {
+        let Expr::Call(_, args) = expr else { return };
+        for start in 0..args.len() {
+            let Expr::Index(object, index) = &args[start] else { continue };
+            let Expr::Name(variable) = &**object else { continue };
+            let Some(&total) = totals.get(variable) else { continue };
+            if index.len() != 1 || constant_value(&index[0]) != Some(0) || start + total > args.len() {
+                continue;
+            }
+            let run = (1..total).all(|k| {
+                matches!(&args[start + k], Expr::Index(obj, idx)
+                    if obj.is_name(variable) && idx.len() == 1 && constant_value(&idx[0]) == Some(k as i64))
+            });
+            if run {
+                *runs.entry(variable.clone()).or_default() += 1;
+            }
+        }
+    });
+    totals.retain(|variable, _| runs.get(variable) == Some(&1));
+    if totals.is_empty() {
+        return;
+    }
+    walk_exprs_mut(body, &mut |expr| {
+        let Expr::Call(_, args) = expr else { return };
+        let mut start = 0;
+        while start < args.len() {
+            let matched = match &args[start] {
+                Expr::Index(object, index) => match &**object {
+                    Expr::Name(variable) => totals.get(variable).copied().filter(|&total| {
+                        index.len() == 1
+                            && constant_value(&index[0]) == Some(0)
+                            && start + total <= args.len()
+                            && (1..total).all(|k| {
+                                matches!(&args[start + k], Expr::Index(obj, idx)
+                                    if obj.is_name(variable)
+                                        && idx.len() == 1
+                                        && constant_value(&idx[0]) == Some(k as i64))
+                            })
+                    }).map(|total| (variable.clone(), total)),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some((variable, total)) = matched {
+                args.drain(start + 1..start + total);
+                args[start] = name(&variable);
+            }
+            start += 1;
+        }
+    });
 }
 
 /// The function a handle expression refers to, as it is written in the view.
@@ -1515,13 +1642,14 @@ fn rename(ctx: &Context, body: &mut Vec<Stmt>) -> HashMap<String, String> {
     let arguments = ctx.argument_names.borrow();
     let uses = if arguments.is_empty() { HashMap::new() } else { super::fold::name_uses(body) };
     let mut plan: Vec<(String, String)> = Vec::new();
+    let mut planned: HashSet<String> = HashSet::new();
     for_locals(body, &mut |ty, name, init| {
         taken.insert(name.clone());
         let scratch = ["slot_", "local_"].iter().any(|prefix| {
             name.strip_prefix(prefix).is_some_and(|suffix| suffix.chars().next().is_some_and(|c| c.is_ascii_digit()))
         });
         if (TEMPORARY.is_match(name) || scratch && init.as_ref().is_some_and(|v| !v.is_name("default")))
-            && !plan.iter().any(|(old, _)| old == name)
+            && !planned.contains(name.as_str())
         {
             let mut base = arguments
                 .get(name)
@@ -1537,6 +1665,7 @@ fn rename(ctx: &Context, body: &mut Vec<Stmt>) -> HashMap<String, String> {
                 }
             }
             if !scratch || base != "v" {
+                planned.insert(name.clone());
                 plan.push((name.clone(), base));
             }
         }

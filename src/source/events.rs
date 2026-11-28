@@ -63,11 +63,15 @@ pub fn group(
         }
     }
 
-    let slot_of = |callee: &str| -> Option<Slot> {
-        let info = tables.virtuals.get(callee)?;
-        let receiver = model.type_named(&info.type_name)?;
-        Some((model.slot_declaring(receiver, info.slot)?, info.slot))
-    };
+    let slot_of_map: HashMap<&str, Slot> = tables
+        .virtuals
+        .iter()
+        .filter_map(|(callee, info)| {
+            let receiver = model.type_named(&info.type_name)?;
+            Some((callee.as_str(), (model.slot_declaring(receiver, info.slot)?, info.slot)))
+        })
+        .collect();
+    let slot_of = |callee: &str| -> Option<Slot> { slot_of_map.get(callee).copied() };
     let mut forwarded = BTreeMap::<Slot, TypeId>::new();
     let mut conflict = HashSet::new();
     for (index, event) in result.iter().enumerate() {
@@ -83,18 +87,20 @@ pub fn group(
             }
         });
     }
-    for (index, body) in bodies.iter().enumerate() {
-        let Some(body) = body else { continue };
-        walk_exprs(body, &mut |expr| {
-            let Some((callee, args)) = expr.as_call() else { return };
-            let Some(slot) = slot_of(&callee) else { return };
-            let Some(event) = forwarded.get(&slot) else { return };
-            if result[index].as_ref().is_none_or(|param| param.ty != *event)
-                || !complete_forward(args, &functions[index])
-            {
-                conflict.insert(slot);
-            }
-        });
+    if !forwarded.is_empty() {
+        for (index, body) in bodies.iter().enumerate() {
+            let Some(body) = body else { continue };
+            walk_exprs(body, &mut |expr| {
+                let Some((callee, args)) = expr.as_call() else { return };
+                let Some(slot) = slot_of(&callee) else { return };
+                let Some(event) = forwarded.get(&slot) else { return };
+                if result[index].as_ref().is_none_or(|param| param.ty != *event)
+                    || !complete_forward(args, &functions[index])
+                {
+                    conflict.insert(slot);
+                }
+            });
+        }
     }
     forwarded.retain(|slot, _| !conflict.contains(slot));
     forwarded.retain(|slot, event| {

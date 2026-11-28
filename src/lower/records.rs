@@ -134,10 +134,18 @@ struct Fold {
 /// accounted-for 24-byte frame region with a contiguous clear/store/snapshot/copy is accepted.
 /// Unknown escapes, extra alias uses, partial copies and interior control flow leave input intact.
 pub(crate) fn recover(lines: Vec<String>, definitions: &mut Definitions) -> Vec<String> {
+    let has_clear = lines.iter().any(|s| s.contains("clear_bytes"));
+    let has_transfer = lines.iter().any(|s| s.contains("zero_slots("));
+    if !has_clear && !has_transfer {
+        return lines;
+    }
     let identifiers: HashSet<String> =
         lines.iter().flat_map(|s| tokens(s).into_iter().map(|r| s[r].trim_start_matches('@').to_owned())).collect();
     if definitions.name.as_ref().is_some_and(|name| identifiers.contains(name)) {
         return lines;
+    }
+    if !has_clear {
+        return recover_transfers(lines, definitions, &identifiers);
     }
     let counts = identifier_counts(&lines);
     let mut folds: Vec<_> = (0..lines.len()).filter_map(|at| match_record(&lines, at)).collect();
@@ -161,6 +169,9 @@ pub(crate) fn recover(lines: Vec<String>, definitions: &mut Definitions) -> Vec<
         .collect();
     folds.retain(|f| valid_frames.contains(&f.frame_name));
     if folds.is_empty() {
+        if !has_transfer {
+            return lines;
+        }
         return recover_transfers(lines, definitions, &identifiers);
     }
     let helper = definitions.name.get_or_insert_with(|| available("Records", &identifiers)).clone();

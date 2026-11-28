@@ -118,7 +118,9 @@ pub(crate) fn summary(
     let (lines, parameters) =
         emitter.flat_function(&prepared.instructions[first..end], &prepared.starts, &prepared.signatures);
     let effects = emitter.native_output_effects();
-    let oracle = Oracle::new(program, symbols, dependencies, HashMap::new(), emitter.native_modref_names());
+    let empty_names = HashMap::new();
+    let native_names = emitter.native_modref_names();
+    let oracle = Oracle::new(program, symbols, dependencies, &empty_names, &native_names);
     let uses = stack_sroa::summarize(&lines, &parameters, &effects, Some(&oracle));
     ACTIVE.with(|active| active.borrow_mut().pop());
     if std::env::var("SC_MODREF_DUMP").is_ok_and(|wanted| wanted == format!("{identifier:08X}:{pc:06X}")) {
@@ -138,9 +140,9 @@ pub(super) struct Oracle<'a> {
     symbols: &'a Symbols,
     dependencies: &'a Dependencies,
     /// Emitted function name -> entry PC, for direct calls inside the listing.
-    local_names: HashMap<String, u32>,
+    local_names: &'a HashMap<String, u32>,
     /// `Natives.Name` -> verified Mod/Ref summary, for the native wrappers the listing has emitted.
-    natives: HashMap<String, Arc<Vec<Use>>>,
+    natives: &'a HashMap<String, Arc<Vec<Use>>>,
     assumptions: stack_sroa::Assumptions,
 }
 
@@ -149,8 +151,8 @@ impl<'a> Oracle<'a> {
         program: &'a Program,
         symbols: &'a Symbols,
         dependencies: &'a Dependencies,
-        local_names: HashMap<String, u32>,
-        natives: HashMap<String, Arc<Vec<Use>>>,
+        local_names: &'a HashMap<String, u32>,
+        natives: &'a HashMap<String, Arc<Vec<Use>>>,
     ) -> Self {
         Oracle { program, symbols, dependencies, local_names, natives, assumptions: Default::default() }
     }

@@ -21,6 +21,173 @@ struct Capture {
     range: std::ops::Range<u64>,
 }
 
+#[derive(Default)]
+struct BodyFacts {
+    refs: HashMap<String, usize>,
+    allocs: HashMap<String, usize>,
+    /// Delegate(target, method) sites in this body: method -> (target_var)
+    bindings: HashMap<String, Vec<String>>,
+}
+
+struct BindingIndex {
+    unique_static_methods: HashSet<String>,
+    per_body: Vec<BodyFacts>,
+    total_refs: HashMap<String, usize>,
+    total_allocs: HashMap<String, usize>,
+    /// method_name -> map of body_index -> last target variable seen in that body
+    bindings_by_method: HashMap<String, HashMap<usize, String>>,
+    tracked_methods: HashSet<String>,
+    tracked_labels: HashSet<String>,
+}
+
+impl BindingIndex {
+    fn new(
+        listing: &Listing,
+        model: &Model,
+        bodies: &[Option<Vec<Stmt>>],
+        helpers: &[super::recover::Helper],
+        tracked_labels: HashSet<String>,
+    ) -> Self {
+        let mut name_counts: HashMap<&str, usize> = HashMap::new();
+        for method in &model.methods {
+            *name_counts.entry(method.name.as_str()).or_default() += 1;
+        }
+        let mut unique_static_methods = HashSet::new();
+        let mut tracked_methods = HashSet::new();
+        for (index, method) in model.methods.iter().enumerate() {
+            if method.role == Role::Static
+                && name_counts.get(method.name.as_str()) == Some(&1)
+                && listing.functions[index].comments.iter().any(|line| line.contains("delegate target only"))
+            {
+                unique_static_methods.insert(method.name.clone());
+                tracked_methods.insert(method.name.clone());
+            }
+        }
+        let mut total_refs: HashMap<String, usize> = HashMap::new();
+        for helper in helpers {
+            walk_exprs(&helper.body, &mut |expr| {
+                if let Some(m) = expr_method_name(expr) {
+                    if tracked_methods.contains(m) {
+                        *total_refs.entry(m.to_owned()).or_default() += 1;
+                    }
+                }
+            });
+        }
+        let mut index = Self {
+            unique_static_methods,
+            per_body: Vec::with_capacity(bodies.len()),
+            total_refs,
+            total_allocs: HashMap::new(),
+            bindings_by_method: HashMap::new(),
+            tracked_methods,
+            tracked_labels,
+        };
+        for (i, body) in bodies.iter().enumerate() {
+            let facts = body.as_deref().map(|b| index.scan_body(b)).unwrap_or_default();
+            index.add_facts(i, &facts);
+            index.per_body.push(facts);
+        }
+        index
+    }
+
+    fn scan_body(&self, body: &[Stmt]) -> BodyFacts {
+        let mut facts = BodyFacts::default();
+        if self.tracked_methods.is_empty() && self.tracked_labels.is_empty() {
+            return facts;
+        }
+        walk_exprs(body, &mut |expr| {
+            if let Some(m) = expr_method_name(expr) {
+                if self.tracked_methods.contains(m) {
+                    *facts.refs.entry(m.to_owned()).or_default() += 1;
+                }
+            }
+            if let Expr::New { ty, array: false, .. } = expr {
+                if self.tracked_labels.contains(ty.as_str()) {
+                    *facts.allocs.entry(ty.clone()).or_default() += 1;
+                }
+            }
+            if let Some((callee, [Expr::Name(target), function])) = expr.as_call() {
+                if callee == "Delegate" {
+                    if let Some(m) = expr_method_name(function) {
+                        if self.tracked_methods.contains(m) {
+                            facts.bindings.entry(m.to_owned()).or_default().push(target.clone());
+                        }
+                    }
+                }
+            }
+        });
+        facts
+    }
+
+    fn add_facts(&mut self, body_index: usize, facts: &BodyFacts) {
+        for (m, &c) in &facts.refs {
+            *self.total_refs.entry(m.clone()).or_default() += c;
+        }
+        for (l, &c) in &facts.allocs {
+            *self.total_allocs.entry(l.clone()).or_default() += c;
+        }
+        for (m, targets) in &facts.bindings {
+            if let Some(last) = targets.last() {
+                self.bindings_by_method.entry(m.clone()).or_default().insert(body_index, last.clone());
+            }
+        }
+    }
+
+    fn remove_facts(&mut self, body_index: usize) {
+        let old = std::mem::take(&mut self.per_body[body_index]);
+        for (m, c) in old.refs {
+            if let Some(v) = self.total_refs.get_mut(&m) {
+                *v -= c;
+            }
+        }
+        for (l, c) in old.allocs {
+            if let Some(v) = self.total_allocs.get_mut(&l) {
+                *v -= c;
+            }
+        }
+        for (m, _) in old.bindings {
+            if let Some(map) = self.bindings_by_method.get_mut(&m) {
+                map.remove(&body_index);
+            }
+        }
+    }
+
+    fn update_body(&mut self, body_index: usize, body: &[Stmt]) {
+        self.remove_facts(body_index);
+        let facts = self.scan_body(body);
+        self.add_facts(body_index, &facts);
+        self.per_body[body_index] = facts;
+    }
+
+    fn lookup(&self, model: &Model, callback: usize, label: &str) -> Option<(usize, String)> {
+        let method = &model.methods[callback].name;
+        if !self.unique_static_methods.contains(method) {
+            return None;
+        }
+        if self.total_refs.get(method).copied().unwrap_or(0) != 1
+            || self.total_allocs.get(label).copied().unwrap_or(0) != 1
+        {
+            return None;
+        }
+        let sites = self.bindings_by_method.get(method)?;
+        let mut best: Option<(usize, &String)> = None;
+        for (&idx, target) in sites {
+            if idx != callback && best.is_none_or(|(prev, _)| idx > prev) {
+                best = Some((idx, target));
+            }
+        }
+        best.map(|(idx, target)| (idx, target.clone()))
+    }
+}
+
+fn expr_method_name(expr: &Expr) -> Option<&str> {
+    match expr {
+        Expr::Name(name) => Some(name.as_str()),
+        Expr::Member(base, field) if base.is_name("Program") => Some(field.as_str()),
+        _ => None,
+    }
+}
+
 pub fn fold(
     listing: &Listing,
     tables: &Tables,
@@ -33,6 +200,23 @@ pub fn fold(
     if bodies.iter().any(|body| body.as_deref().is_none_or(super::has_raw)) {
         return recovered;
     }
+    let classes_with_methods: HashSet<usize> = model.methods.iter().filter_map(|m| m.class).collect();
+    let tracked_labels: HashSet<String> = listing
+        .functions
+        .iter()
+        .filter_map(|f| closure_parameter(f))
+        .filter_map(|p| view_type(model, tables, &p.ty).and_then(|id| model.class_of(id)))
+        .map(|class| model.classes[class].label.clone())
+        .collect();
+    let mut index_map = BindingIndex::new(listing, model, bodies, helpers, tracked_labels);
+    let mut by_capture_type: HashMap<crate::roles::TypeId, Vec<usize>> = HashMap::new();
+    for (idx, func) in listing.functions.iter().enumerate() {
+        if let Some(ty) = closure_parameter(func).and_then(|param| view_type(model, tables, &param.ty)) {
+            by_capture_type.entry(ty).or_default().push(idx);
+        }
+    }
+    let helpers_by_name: HashMap<&str, usize> =
+        listing.helpers.iter().enumerate().map(|(i, h)| (h.name.as_str(), i)).collect();
     // Inner closures can expose ordinary field reads of an enclosing closure.
     loop {
         let mut changed = false;
@@ -47,37 +231,38 @@ pub fn fold(
             let capture_type = &model.classes[class];
             let display_class = model.verified_type_name(capture_type.id).is_some_and(is_display_class);
             if capture_type.kind != ClassKind::Class
-                || model.methods.iter().any(|method| method.class == Some(class))
+                || classes_with_methods.contains(&class)
                 || (!display_class && !matches!(function.ret.as_str(), "void" | "VmValue"))
             {
                 continue;
             }
             let mut callbacks = HashMap::new();
-            let Some((caller, variable)) =
-                binding(listing, model, bodies, helpers, index, &capture_type.label, &recovered.functions)
-            else {
+            let Some((caller, variable)) = index_map.lookup(model, index, &capture_type.label) else {
                 continue;
             };
             callbacks.insert(model.methods[index].name.as_str(), index);
             if display_class {
-                for (other, candidate) in listing.functions.iter().enumerate() {
-                    if other == index
-                        || other == caller
-                        || recovered.functions.contains(&other)
-                        || externally_referenced(model, program, candidate.pc)
-                        || closure_parameter(candidate).and_then(|param| view_type(model, tables, &param.ty))
-                            != Some(capture_type.id)
-                    {
-                        continue;
-                    }
-                    if binding(listing, model, bodies, helpers, other, &capture_type.label, &recovered.functions)
-                        .is_some_and(|(site, receiver)| site == caller && receiver == variable)
-                    {
-                        callbacks.insert(model.methods[other].name.as_str(), other);
+                if let Some(siblings) = by_capture_type.get(&capture_type.id) {
+                    for &other in siblings {
+                        let candidate = &listing.functions[other];
+                        if other == index
+                            || other == caller
+                            || recovered.functions.contains(&other)
+                            || externally_referenced(model, program, candidate.pc)
+                        {
+                            continue;
+                        }
+                        if index_map
+                            .lookup(model, other, &capture_type.label)
+                            .is_some_and(|(site, receiver)| site == caller && receiver == variable)
+                        {
+                            callbacks.insert(model.methods[other].name.as_str(), other);
+                        }
                     }
                 }
             }
-            let Some(view) = listing.helpers.iter().find(|helper| helper.name == parameter.ty) else { continue };
+            let Some(&view_idx) = helpers_by_name.get(parameter.ty.as_str()) else { continue };
+            let view = &listing.helpers[view_idx];
             let view = view.lines.join(" ").split_whitespace().collect::<Vec<_>>().join(" ");
             let mut body = bodies[caller].as_ref().expect("readable").clone();
             let outer = &listing.functions[caller];
@@ -137,6 +322,10 @@ pub fn fold(
             });
             if !found {
                 continue;
+            }
+            index_map.update_body(caller, &body);
+            for &cb in callbacks.values() {
+                index_map.remove_facts(cb);
             }
             bodies[caller] = Some(body);
             recovered.functions.extend(callbacks.values().copied());
@@ -418,51 +607,6 @@ fn method_ref(expr: &Expr, method: &str) -> bool {
 fn binding_target<'a>(expr: &'a Expr, method: &str) -> Option<&'a String> {
     let (callee, [Expr::Name(target), function]) = expr.as_call()? else { return None };
     (callee == "Delegate" && method_ref(function, method)).then_some(target)
-}
-
-fn binding(
-    listing: &Listing,
-    model: &Model,
-    bodies: &[Option<Vec<Stmt>>],
-    helpers: &[super::recover::Helper],
-    callback: usize,
-    label: &str,
-    removed: &HashSet<usize>,
-) -> Option<(usize, String)> {
-    let method = &model.methods[callback];
-    if method.role != Role::Static
-        || model.methods.iter().filter(|other| other.name == method.name).count() != 1
-        || !listing.functions[callback].comments.iter().any(|line| line.contains("delegate target only"))
-    {
-        return None;
-    }
-    let method = &method.name;
-    let mut references = 0;
-    for helper in helpers {
-        walk_exprs(&helper.body, &mut |expr| references += usize::from(method_ref(expr, method)));
-    }
-    let mut allocations = 0;
-    let mut candidate = None;
-    for (index, body) in bodies.iter().enumerate() {
-        if removed.contains(&index) {
-            continue;
-        }
-        let Some(body) = body else { continue };
-        walk_exprs(body, &mut |expr| {
-            references += usize::from(method_ref(expr, method));
-            allocations += usize::from(matches!(expr, Expr::New { ty, array: false, .. } if ty == label));
-            if index != callback {
-                if let Some(target) = binding_target(expr, method) {
-                    candidate = Some((index, target.clone()));
-                }
-            }
-        });
-    }
-    if references == 1 && allocations == 1 {
-        candidate
-    } else {
-        None
-    }
 }
 
 fn declarations(body: &mut Vec<Stmt>) -> impl Iterator<Item = String> {

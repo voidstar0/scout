@@ -28,21 +28,10 @@ pub(super) struct Token {
     pub range: Range<usize>,
 }
 
-const TWO_CHAR: [&str; 20] = [
-    "==", "!=", "<=", ">=", "&&", "||", "<<", ">>", "++", "--", "=>", "+=", "-=", "*=", "/=", "|=", "&=", "^=", "??",
-    "->",
-];
-
 /// Tokenize one emitted C# line. Returns `None` for constructs this module never rewrites
 /// (non-ASCII text, verbatim/interpolated strings, unterminated literals or comments).
 pub(super) fn lex(text: &str) -> Option<Vec<Token>> {
     if !text.is_ascii() {
-        return None;
-    }
-    // `TWO_CHAR` holds the compound assignments the passes built on this tokenizer model as
-    // writes. Any other one (`%=`, `<<=`, `>>=`, `>>>=`, `??=`) would be split into an operator
-    // and `=` and its target taken for a read, so such a line is not tokenized at all.
-    if super::stack_lift::compound_assignments(text).iter().any(|op| !TWO_CHAR.contains(op)) {
         return None;
     }
     let bytes = text.as_bytes();
@@ -101,7 +90,25 @@ pub(super) fn lex(text: &str) -> Option<Vec<Token>> {
             }
             Kind::Number
         } else {
-            i += if TWO_CHAR.iter().any(|op| bytes[i..].starts_with(op.as_bytes())) { 2 } else { 1 };
+            // `TWO_CHAR` holds the compound assignments the passes built on this tokenizer model as
+            // writes. Any other one (`%=`, `<<=`, `>>=`, `>>>=`, `??=`) would be split into an
+            // operator and `=` and its target taken for a read, so such a line is rejected directly.
+            let rem = &bytes[i..];
+            if (c == b'%' && rem.starts_with(b"%="))
+                || (c == b'<' && rem.starts_with(b"<<="))
+                || (c == b'>' && (rem.starts_with(b">>=") || rem.starts_with(b">>>=")))
+                || (c == b'?' && rem.starts_with(b"??="))
+            {
+                return None;
+            }
+            let two = matches!(
+                rem.get(..2),
+                Some(
+                    b"==" | b"!=" | b"<=" | b">=" | b"&&" | b"||" | b"<<" | b">>" | b"++" | b"--" | b"=>"
+                        | b"+=" | b"-=" | b"*=" | b"/=" | b"|=" | b"&=" | b"^=" | b"??" | b"->"
+                )
+            );
+            i += if two { 2 } else { 1 };
             Kind::Punct
         };
         if i > bytes.len() {

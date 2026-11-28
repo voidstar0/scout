@@ -91,6 +91,9 @@ struct Loop {
 /// every occurrence of the counter belongs to that declaration or to one of the loops, so each
 /// `for` owns a fresh variable that nothing reads between or after them.
 fn counted_loops(mut lines: Vec<String>) -> Vec<String> {
+    if !lines.iter().any(|line| line.trim_start().starts_with("while (")) {
+        return lines;
+    }
     let mut refused: Vec<String> = Vec::new();
     loop {
         let Some(scope) = scope(&lines) else { return lines };
@@ -294,8 +297,8 @@ enum Use {
 ///   write keeps exactly those bits.
 fn typed_scalars(mut lines: Vec<String>) -> Vec<String> {
     let Some(scope) = scope(&lines) else { return lines };
-    let Some(counts) = variable_counts(&lines) else { return lines };
     let mut names: Vec<String> = Vec::new();
+    let mut seen_names: std::collections::HashSet<&str> = std::collections::HashSet::new();
     for line in &lines[scope.body.clone()] {
         if let Some((name, _)) = line
             .trim()
@@ -303,15 +306,45 @@ fn typed_scalars(mut lines: Vec<String>) -> Vec<String> {
             .and_then(|rest| rest.strip_suffix(';'))
             .and_then(|rest| rest.split_once(" = "))
         {
-            if identifier(name) && !names.iter().any(|known| known == name) {
+            if identifier(name) && seen_names.insert(name) {
                 names.push(name.to_owned());
             }
         }
     }
+    if names.is_empty() {
+        return lines;
+    }
+    let Some(counts) = variable_counts(&lines) else { return lines };
+    // Pre-tokenize scope.body once and index which lines mention each candidate identifier.
+    let body_start = scope.body.start;
+    let body_len = scope.body.len();
+    let mut cached_tokens: Vec<Option<Vec<Token>>> = Vec::with_capacity(body_len);
+    let mut candidate_lines: HashMap<String, Vec<usize>> = HashMap::new();
+    let candidate_set: std::collections::HashSet<&str> = names.iter().map(String::as_str).collect();
+    for offset in 0..body_len {
+        let index = body_start + offset;
+        let line = &lines[index];
+        let toks = code_tokens(line);
+        if let Some(ref toks) = toks {
+            let mut added_on_line: Vec<&str> = Vec::new();
+            for (i, tok) in toks.iter().enumerate() {
+                if tok.kind == Kind::Ident && (i == 0 || word(line, toks, i - 1) != ".") {
+                    let w = &line[tok.range.clone()];
+                    if candidate_set.contains(w) && !added_on_line.contains(&w) {
+                        added_on_line.push(w);
+                        candidate_lines.entry(w.to_owned()).or_default().push(index);
+                    }
+                }
+            }
+        }
+        cached_tokens.push(toks);
+    }
     for name in names {
-        if let Some(rewritten) = typed_scalar(&lines, &name, &scope, &counts) {
+        let Some(occ_lines) = candidate_lines.get(&name) else { continue };
+        if let Some(rewritten) = typed_scalar(&lines, &name, &scope, &counts, occ_lines, &cached_tokens, body_start) {
             for (index, line) in rewritten {
                 lines[index] = line;
+                cached_tokens[index - body_start] = code_tokens(&lines[index]);
             }
         }
     }
@@ -323,20 +356,20 @@ fn typed_scalar(
     name: &str,
     scope: &Scope,
     counts: &HashMap<String, usize>,
+    occ_lines: &[usize],
+    cached_tokens: &[Option<Vec<Token>>],
+    body_start: usize,
 ) -> Option<Vec<(usize, String)>> {
     if !scope.declared.contains(name) || scope.unstable.contains(name) {
         return None;
     }
     // (line, token, use, right-hand side for declarations and writes)
     let mut uses: Vec<(usize, usize, Use, Option<Range<usize>>)> = Vec::new();
-    for index in scope.body.clone() {
+    for &index in occ_lines {
         let line = &lines[index];
-        if !line.contains(name) {
-            continue;
-        }
-        let tokens = code_tokens(line)?;
-        let w = |i: usize| word(line, &tokens, i);
-        for at in occurrences(line, &tokens, name) {
+        let tokens = cached_tokens[index - body_start].as_ref()?;
+        let w = |i: usize| word(line, tokens, i);
+        for at in occurrences(line, tokens, name) {
             let rhs = || {
                 let last = tokens.len().checked_sub(1).filter(|&last| w(last) == ";")?;
                 let first = tokens.get(at + 2)?;
@@ -346,11 +379,11 @@ fn typed_scalar(
                 uses.push((index, at, Use::Declaration, Some(rhs()?)));
             } else if at == 0 && w(1) == "=" {
                 uses.push((index, at, Use::Write, Some(rhs()?)));
-            } else if let Some((range, kind)) = narrow_read(line, &tokens, at) {
+            } else if let Some((range, kind)) = narrow_read(line, tokens, at) {
                 uses.push((index, at, Use::Narrow(range, kind), None));
             } else {
-                let var = w(0) == "var" && at > 0 && assignment(line, &tokens, scope) == Some(at - 1);
-                if var || !value_operand(line, &tokens, at, scope) {
+                let var = w(0) == "var" && at > 0 && assignment(line, tokens, scope) == Some(at - 1);
+                if var || !value_operand(line, tokens, at, scope) {
                     return None;
                 }
                 uses.push((index, at, Use::Whole, None));

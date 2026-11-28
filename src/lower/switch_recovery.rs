@@ -177,9 +177,74 @@ impl Test {
     }
 }
 
+struct FunctionIndex<'a> {
+    labels: HashMap<&'a str, usize>,
+    sorted_labels: Vec<usize>,
+    incoming_gotos: HashMap<usize, Vec<usize>>,
+    token_bounds: HashMap<&'a str, (usize, usize)>,
+}
+
+impl<'a> FunctionIndex<'a> {
+    fn new(lines: &'a [String]) -> Self {
+        let labels: HashMap<&'a str, usize> =
+            lines.iter().enumerate().filter_map(|(i, l)| label(l).map(|name| (name, i))).collect();
+        let mut sorted_labels: Vec<usize> = labels.values().copied().collect();
+        sorted_labels.sort_unstable();
+        let mut incoming_gotos: HashMap<usize, Vec<usize>> = HashMap::new();
+        let mut token_bounds: HashMap<&'a str, (usize, usize)> = HashMap::new();
+        if !labels.is_empty() {
+            for (at, line) in lines.iter().enumerate() {
+                let parts = tokens(line);
+                for range in &parts {
+                    let word = &line[range.clone()];
+                    token_bounds.entry(word).and_modify(|bounds| bounds.1 = at).or_insert((at, at));
+                }
+                for pair in parts.windows(2) {
+                    if &line[pair[0].clone()] == "goto" {
+                        if let Some(&to) = labels.get(&line[pair[1].clone()]) {
+                            incoming_gotos.entry(to).or_default().push(at);
+                        }
+                    }
+                }
+            }
+        }
+        Self { labels, sorted_labels, incoming_gotos, token_bounds }
+    }
+
+    fn has_external_entry(&self, region: std::ops::Range<usize>) -> bool {
+        let lo = self.sorted_labels.partition_point(|&pos| pos < region.start);
+        for &to in &self.sorted_labels[lo..] {
+            if to >= region.end {
+                break;
+            }
+            if let Some(sources) = self.incoming_gotos.get(&to) {
+                if sources.iter().any(|at| !region.contains(at)) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn token_escapes(&self, name: &str, region: std::ops::Range<usize>) -> bool {
+        self.token_bounds
+            .get(name)
+            .is_some_and(|&(first, last)| first < region.start || last >= region.end)
+    }
+
+    fn labels_in(&self, lo_excl: usize, hi_incl: usize) -> &[usize] {
+        if lo_excl >= hi_incl {
+            return &[];
+        }
+        let lo = self.sorted_labels.partition_point(|&pos| pos <= lo_excl);
+        let hi = self.sorted_labels.partition_point(|&pos| pos <= hi_incl);
+        &self.sorted_labels[lo..hi]
+    }
+}
+
 struct Candidate<'a> {
     lines: &'a [String],
-    labels: HashMap<String, usize>,
+    labels: &'a HashMap<&'a str, usize>,
     tests: HashMap<usize, Test>,
     nodes: HashSet<usize>,
     leaves: BTreeSet<usize>,
@@ -212,7 +277,7 @@ impl<'a> Candidate<'a> {
         } else if let Some(branch) =
             test(text, constants).filter(|t| t.selector == self.selector && t.domain == self.domain)
         {
-            let to = *self.labels.get(&branch.target)?;
+            let to = *self.labels.get(branch.target.as_str())?;
             self.nodes.insert(at);
             self.tests.insert(at, branch);
             self.explore(to, constants, active)?;
@@ -226,7 +291,7 @@ impl<'a> Candidate<'a> {
     fn exit(&self, mut at: usize, value: u64) -> usize {
         while self.nodes.contains(&at) {
             if let Some(branch) = self.tests.get(&at) {
-                at = if branch.accepts(value) { self.labels[&branch.target] } else { at + 1 };
+                at = if branch.accepts(value) { self.labels[branch.target.as_str()] } else { at + 1 };
             } else if let Some(dest) = target(&self.lines[at]) {
                 at = self.labels[dest];
             } else {
@@ -298,13 +363,16 @@ impl<'a> Candidate<'a> {
     }
 }
 
-fn recover_at(lines: &[String], start: usize, constants: &HashMap<String, u64>) -> Option<(usize, String)> {
+fn recover_at<'a>(
+    lines: &'a [String],
+    start: usize,
+    constants: &HashMap<String, u64>,
+    index: &FunctionIndex<'a>,
+) -> Option<(usize, String)> {
     let initial = test(&lines[start], constants)?;
-    let labels: HashMap<_, _> =
-        lines.iter().enumerate().filter_map(|(i, l)| label(l).map(|l| (l.to_owned(), i))).collect();
     let mut graph = Candidate {
         lines,
-        labels,
+        labels: &index.labels,
         tests: HashMap::new(),
         nodes: HashSet::new(),
         leaves: BTreeSet::new(),
@@ -365,9 +433,7 @@ fn recover_at(lines: &[String], start: usize, constants: &HashMap<String, u64>) 
         // Case-local declarations cannot escape into other arms or the function tail.
         for line in &lines[leaf..tail] {
             if let Some(name) = structure::declared(line) {
-                if lines.iter().enumerate().any(|(at, line)| {
-                    !(leaf..tail).contains(&at) && tokens(line).iter().any(|r| &line[r.clone()] == name)
-                }) {
+                if index.token_escapes(name, leaf..tail) {
                     return None;
                 }
             }
@@ -381,17 +447,8 @@ fn recover_at(lines: &[String], start: usize, constants: &HashMap<String, u64>) 
     if (start..end).any(|at| !covered.contains(&at) && label(&lines[at]).is_none()) {
         return None;
     }
-    for (at, line) in lines.iter().enumerate() {
-        let parts = tokens(line);
-        for pair in parts.windows(2) {
-            if &line[pair[0].clone()] == "goto" {
-                if let Some(&to) = graph.labels.get(&line[pair[1].clone()]) {
-                    if (start..end).contains(&to) && !(start..end).contains(&at) {
-                        return None;
-                    }
-                }
-            }
-        }
+    if index.has_external_entry(start..end) {
+        return None;
     }
     // Bodies may share only labels and return statements; duplicating other work is unsafe.
     let mut seen = HashSet::new();
@@ -457,7 +514,7 @@ fn recover_at(lines: &[String], start: usize, constants: &HashMap<String, u64>) 
 
 /// One scalar assignment, followed by a direct jump or fallthrough to a label. Keeping this
 /// boundary narrow avoids moving declarations or merging arbitrary effectful basic blocks.
-fn assignment_arm(lines: &[String], leaf: usize, labels: &HashMap<String, usize>) -> Option<(usize, usize, String)> {
+fn assignment_arm(lines: &[String], leaf: usize, labels: &HashMap<&str, usize>) -> Option<(usize, usize, String)> {
     let statement = lines.get(leaf)?.trim();
     let (lhs, rhs) = statement.strip_suffix(';')?.split_once(" = ")?;
     if !identifier(lhs) || rhs.is_empty() || statement.contains('\n') {
@@ -484,13 +541,16 @@ fn case_label(graph: &Candidate<'_>, value: u64) -> String {
 
 /// Recover value-producing dispatches that assign one existing scalar and meet at a shared
 /// forward label. A default may perform no assignment, preserving the prior scalar value.
-fn recover_join_at(lines: &[String], start: usize, constants: &HashMap<String, u64>) -> Option<(usize, String)> {
+fn recover_join_at<'a>(
+    lines: &'a [String],
+    start: usize,
+    constants: &HashMap<String, u64>,
+    index: &FunctionIndex<'a>,
+) -> Option<(usize, String)> {
     let initial = test(&lines[start], constants)?;
-    let labels: HashMap<_, _> =
-        lines.iter().enumerate().filter_map(|(i, l)| label(l).map(|l| (l.to_owned(), i))).collect();
     let mut initial_graph = Candidate {
         lines,
-        labels,
+        labels: &index.labels,
         tests: HashMap::new(),
         nodes: HashSet::new(),
         leaves: BTreeSet::new(),
@@ -507,27 +567,31 @@ fn recover_join_at(lines: &[String], start: usize, constants: &HashMap<String, u
     let joins: BTreeSet<_> = initial_graph
         .leaves
         .iter()
-        .filter_map(|&leaf| assignment_arm(lines, leaf, &initial_graph.labels).map(|arm| arm.0))
+        .filter_map(|&leaf| assignment_arm(lines, leaf, initial_graph.labels).map(|arm| arm.0))
         .filter(|&join| join > start)
         .collect();
     for join in joins {
-        if let Some(replacement) = joining_region(&initial_graph, start, join, constants) {
+        if let Some(replacement) = joining_region(&initial_graph, start, join, constants, index) {
             return Some((join, replacement));
         }
     }
     None
 }
 
-fn joining_region(
-    initial: &Candidate<'_>,
+fn joining_region<'a>(
+    initial: &Candidate<'a>,
     start: usize,
     join: usize,
     constants: &HashMap<String, u64>,
+    index: &FunctionIndex<'a>,
 ) -> Option<String> {
+    if index.has_external_entry(start..join) {
+        return None;
+    }
     let lines = initial.lines;
     let mut graph = Candidate {
         lines,
-        labels: initial.labels.clone(),
+        labels: initial.labels,
         tests: HashMap::new(),
         nodes: HashSet::new(),
         leaves: BTreeSet::new(),
@@ -547,7 +611,7 @@ fn joining_region(
         let statement = if leaf == join {
             String::new()
         } else {
-            let (next, end, statement) = assignment_arm(lines, leaf, &graph.labels)?;
+            let (next, end, statement) = assignment_arm(lines, leaf, graph.labels)?;
             if next != join || leaf < start || end > join {
                 return None;
             }
@@ -569,20 +633,6 @@ fn joining_region(
     destination?;
     if (start..join).any(|at| !covered.contains(&at) && label(&lines[at]).is_none()) {
         return None;
-    }
-    // The join remains outside the replacement and may have other incoming edges; no other
-    // replaced label can be entered from outside the dispatch region.
-    for (at, line) in lines.iter().enumerate() {
-        let parts = tokens(line);
-        for pair in parts.windows(2) {
-            if &line[pair[0].clone()] == "goto" {
-                if let Some(&to) = graph.labels.get(&line[pair[1].clone()]) {
-                    if (start..join).contains(&to) && !(start..join).contains(&at) {
-                        return None;
-                    }
-                }
-            }
-        }
     }
     let mut cuts = graph.domain.cuts();
     for branch in graph.tests.values() {
@@ -649,17 +699,16 @@ fn joining_region(
 /// Multi-statement arms may branch internally, but all nonterminal exits must reach one
 /// forward join. Keep this separate from the smaller scalar-join strategy: no RHS or memory
 /// operation is synthesized, shared, hoisted or dropped by this recovery.
-fn recover_effectful_join_at(
-    lines: &[String],
+fn recover_effectful_join_at<'a>(
+    lines: &'a [String],
     start: usize,
     constants: &HashMap<String, u64>,
+    index: &FunctionIndex<'a>,
 ) -> Option<(usize, String)> {
     let initial = test(lines.get(start)?, constants)?;
-    let labels: HashMap<_, _> =
-        lines.iter().enumerate().filter_map(|(i, l)| label(l).map(|name| (name.to_owned(), i))).collect();
     let mut graph = Candidate {
         lines,
-        labels,
+        labels: &index.labels,
         tests: HashMap::new(),
         nodes: HashSet::new(),
         leaves: BTreeSet::new(),
@@ -672,38 +721,74 @@ fn recover_effectful_join_at(
         return None;
     }
     let first_leaf = *graph.leaves.first()?;
-    let joins: BTreeSet<_> =
-        graph.labels.values().copied().filter(|&join| join > first_leaf && join - start <= 2048).collect();
-    for join in joins {
-        if let Some(body) = effectful_join_region(&graph, start, join, constants) {
+    for &join in index.labels_in(first_leaf, start + 2048) {
+        if let Some(body) = effectful_join_region(&graph, start, join, constants, index) {
             return Some((join, body));
         }
     }
     None
 }
 
-fn effectful_join_region(
-    initial: &Candidate<'_>,
+fn effectful_join_region<'a>(
+    initial: &Candidate<'a>,
     start: usize,
     join: usize,
     constants: &HashMap<String, u64>,
+    index: &FunctionIndex<'a>,
 ) -> Option<String> {
+    if index.has_external_entry(start..join) {
+        return None;
+    }
     let lines = initial.lines;
-    let mut graph = Candidate {
-        lines,
-        labels: initial.labels.clone(),
-        tests: HashMap::new(),
-        nodes: HashSet::new(),
-        leaves: BTreeSet::new(),
-        selector: initial.selector.clone(),
-        domain: initial.domain,
-        stop: Some(join),
+    let reexplored;
+    let graph: &Candidate<'a> = if initial.nodes.contains(&join) || initial.leaves.contains(&join) {
+        let mut g = Candidate {
+            lines,
+            labels: initial.labels,
+            tests: HashMap::new(),
+            nodes: HashSet::new(),
+            leaves: BTreeSet::new(),
+            selector: initial.selector.clone(),
+            domain: initial.domain,
+            stop: Some(join),
+        };
+        g.explore(start, constants, &mut HashSet::new())?;
+        reexplored = g;
+        &reexplored
+    } else {
+        initial
     };
-    graph.explore(start, constants, &mut HashSet::new())?;
     if graph.tests.len() < 3
         || graph.nodes.iter().any(|&at| !(start..join).contains(&at))
         || graph.leaves.iter().any(|&at| at < start || at > join)
     {
+        return None;
+    }
+    // Validate all arm boundaries, control-flow, declaration scopes, and full coverage BEFORE
+    // running the interval partition or the expensive structurer on any arm body.
+    let mut covered = graph.nodes.clone();
+    let mut arm_ranges: Vec<(usize, usize)> = Vec::with_capacity(graph.leaves.len());
+    for &leaf in &graph.leaves {
+        if leaf == join {
+            arm_ranges.push((leaf, join));
+            continue;
+        }
+        let end = (leaf + 1..join).find(|at| graph.nodes.contains(at) || graph.leaves.contains(at)).unwrap_or(join);
+        if end - leaf > 512 {
+            return None;
+        }
+        verify_join_arm(graph, leaf, end, join)?;
+        for line in &lines[leaf..end] {
+            if let Some(name) = structure::declared(line) {
+                if index.token_escapes(name, leaf..end) {
+                    return None;
+                }
+            }
+        }
+        covered.extend(leaf..end);
+        arm_ranges.push((leaf, end));
+    }
+    if (start..join).any(|at| !covered.contains(&at) && label(&lines[at]).is_none()) {
         return None;
     }
     // The complete interval partition remains the authority for signedness and default reachability.
@@ -746,31 +831,14 @@ fn effectful_join_region(
     if graph.leaves.iter().any(|leaf| !used.contains(leaf)) {
         return None;
     }
-    let mut covered = graph.nodes.clone();
     let mut actions = BTreeMap::new();
-    for &leaf in &graph.leaves {
+    for (leaf, end) in arm_ranges {
         if leaf == join {
             actions.insert(leaf, Vec::new());
             continue;
         }
-        let end = (leaf + 1..join).find(|at| graph.nodes.contains(at) || graph.leaves.contains(at)).unwrap_or(join);
-        if end - leaf > 512 {
-            return None;
-        }
-        verify_join_arm(&graph, leaf, end, join)?;
-        // Variables declared in a case cannot become inputs of a different case or the shared tail.
-        for line in &lines[leaf..end] {
-            if let Some(name) = structure::declared(line) {
-                if lines.iter().enumerate().any(|(at, line)| {
-                    !(leaf..end).contains(&at) && tokens(line).iter().any(|r| &line[r.clone()] == name)
-                }) {
-                    return None;
-                }
-            }
-        }
-        covered.extend(leaf..end);
         let mut exit = format!("L_dispatch_end_{start}_{leaf}");
-        while graph.labels.contains_key(&exit) {
+        while graph.labels.contains_key(exit.as_str()) {
             exit.push('_');
         }
         let mut body = Vec::new();
@@ -791,22 +859,6 @@ fn effectful_join_region(
         body.push("break;".into());
         actions.insert(leaf, body);
     }
-    if (start..join).any(|at| !covered.contains(&at) && label(&lines[at]).is_none()) {
-        return None;
-    }
-    // The shared continuation may have external entries. No displaced decision or arm label may.
-    for (at, line) in lines.iter().enumerate() {
-        let parts = tokens(line);
-        for pair in parts.windows(2) {
-            if &line[pair[0].clone()] == "goto" {
-                if let Some(&to) = graph.labels.get(&line[pair[1].clone()]) {
-                    if (start..join).contains(&to) && !(start..join).contains(&at) {
-                        return None;
-                    }
-                }
-            }
-        }
-    }
     let mut grouped = BTreeMap::<usize, Vec<u64>>::new();
     for (value, leaf) in singleton {
         grouped.entry(leaf).or_default().push(value);
@@ -823,9 +875,9 @@ fn effectful_join_region(
         result.push("    }".into());
     };
     for (leaf, values) in grouped {
-        emit(leaf, values.into_iter().map(|value| case_label(&graph, value)).collect());
+        emit(leaf, values.into_iter().map(|value| case_label(graph, value)).collect());
     }
-    let mut labels: Vec<_> = explicit_default.into_iter().map(|value| case_label(&graph, value)).collect();
+    let mut labels: Vec<_> = explicit_default.into_iter().map(|value| case_label(graph, value)).collect();
     labels.push("default:".into());
     emit(default, labels);
     result.push("}".into());
@@ -890,16 +942,19 @@ fn verify_join_arm(graph: &Candidate<'_>, start: usize, end: usize, join: usize)
 /// A64-bit tree can share action labels with another selector (for example a bounded jump
 /// table). Recover its pure decision prefix while retaining all action labels and their join.
 /// This fallback deliberately does not change the audited32-bit body-moving strategies.
-fn recover_wide_branch_at(lines: &[String], start: usize, constants: &HashMap<String, u64>) -> Option<(usize, String)> {
+fn recover_wide_branch_at<'a>(
+    lines: &'a [String],
+    start: usize,
+    constants: &HashMap<String, u64>,
+    index: &FunctionIndex<'a>,
+) -> Option<(usize, String)> {
     let initial = test(lines.get(start)?, constants)?;
     if initial.domain != Domain::Bits64 {
         return None;
     }
-    let labels =
-        lines.iter().enumerate().filter_map(|(i, line)| label(line).map(|name| (name.to_owned(), i))).collect();
     let mut graph = Candidate {
         lines,
-        labels,
+        labels: &index.labels,
         tests: HashMap::new(),
         nodes: HashSet::new(),
         leaves: BTreeSet::new(),
@@ -965,16 +1020,8 @@ fn recover_wide_branch_at(lines: &[String], start: usize, constants: &HashMap<St
             destinations.insert(leaf, format!("goto {name};"));
         }
     }
-    for (at, line) in lines.iter().enumerate() {
-        for pair in tokens(line).windows(2) {
-            if &line[pair[0].clone()] == "goto" {
-                if let Some(&to) = graph.labels.get(&line[pair[1].clone()]) {
-                    if (start..end).contains(&to) && !(start..end).contains(&at) {
-                        return None;
-                    }
-                }
-            }
-        }
+    if index.has_external_entry(start..end) {
+        return None;
     }
     let mut result = vec![graph.domain.switch(&graph.selector), "{".into()];
     for (value, leaf) in singletons {
@@ -1190,13 +1237,17 @@ fn normalize_affine_tables(lines: Vec<String>) -> Vec<String> {
 
 pub(super) fn recover(lines: Vec<String>, constants: &HashMap<String, u64>) -> Vec<String> {
     let lines = normalize_affine_tables(lines);
-    let mut result = Vec::new();
+    let index = FunctionIndex::new(&lines);
+    if index.labels.is_empty() {
+        return lines;
+    }
+    let mut result = Vec::with_capacity(lines.len());
     let mut at = 0;
     while at < lines.len() {
-        if let Some((end, replacement)) = recover_at(&lines, at, constants)
-            .or_else(|| recover_join_at(&lines, at, constants))
-            .or_else(|| recover_effectful_join_at(&lines, at, constants))
-            .or_else(|| recover_wide_branch_at(&lines, at, constants))
+        if let Some((end, replacement)) = recover_at(&lines, at, constants, &index)
+            .or_else(|| recover_join_at(&lines, at, constants, &index))
+            .or_else(|| recover_effectful_join_at(&lines, at, constants, &index))
+            .or_else(|| recover_wide_branch_at(&lines, at, constants, &index))
         {
             result.push(replacement);
             at = end;

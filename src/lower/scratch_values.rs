@@ -83,16 +83,19 @@ pub(crate) fn recover(lines: Vec<String>, definitions: &mut Definitions) -> Vec<
 }
 
 fn recover_inner(lines: &[String], definitions: &mut Definitions) -> Option<Vec<String>> {
-    let identifiers: HashSet<_> = lines
-        .iter()
-        .flat_map(|line| tokens(line).into_iter().map(|r| line[r].trim_start_matches('@').to_owned()))
-        .collect();
-    if definitions.name.as_ref().is_some_and(|name| identifiers.contains(name)) {
+    if !lines.iter().any(|line| line.contains("Array.Copy(")) {
         return None;
     }
     let frames: Vec<_> = lines.iter().enumerate().filter_map(|(i, line)| frame(line).map(|size| (i, size))).collect();
     let &(frame_line, length) = frames.first()?;
     if frames.len() != 1 || length > 1_048_576 {
+        return None;
+    }
+    let identifiers: HashSet<_> = lines
+        .iter()
+        .flat_map(|line| tokens(line).into_iter().map(|r| line[r].trim_start_matches('@').to_owned()))
+        .collect();
+    if definitions.name.as_ref().is_some_and(|name| identifiers.contains(name)) {
         return None;
     }
     let mut aliases = HashMap::new();

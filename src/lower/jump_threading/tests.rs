@@ -9,7 +9,7 @@ fn body(text: &str) -> String {
 }
 
 fn with(text: &str, mode: Threading) -> String {
-    run(lines(&body(text)), mode).0.join("\n")
+    run(lines(&body(text)), mode, None).0.join("\n")
 }
 
 fn plain(text: &str) -> String {
@@ -257,7 +257,7 @@ fn a_cell_is_known_only_across_statements_that_cannot_write_memory() {
 
 #[test]
 fn jump_bookkeeping_only_touches_jumps_and_labels() {
-    let tidy = |text: &str| simplify_jumps(lines(&body(text))).join("\n");
+    let tidy = |text: &str| simplify_jumps(lines(&body(text))).0.join("\n");
     let output = tidy("if (as_u32(arg0) != 0) goto L_1;\nNatives.Touch(arg0);\nL_1:\ngoto L_2;\nL_3:\nNatives.Touch(arg1);\ngoto L_4;\nL_4:\nreturn 0;\nL_2:\nNatives.Touch(1);\ngoto L_3;");
     assert!(
         output.contains(
@@ -433,7 +433,7 @@ fn export_compiled_value_flow_cases() {
         code.push('\n');
         let mut changed = false;
         for (suffix, mode) in [("None", Threading::None), ("Complete", Threading::Complete), ("All", Threading::All)] {
-            let output = run(lines(&raw), mode).0.join("\n");
+            let output = run(lines(&raw), mode, None).0.join("\n");
             changed |= output != raw;
             code.push_str(&output.replace(&format!("Raw_{i}("), &format!("{suffix}_{i}(")));
             code.push('\n');

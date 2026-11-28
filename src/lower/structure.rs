@@ -214,6 +214,7 @@ fn balanced(text: &str) -> bool {
 struct Graph<'a> {
     lines: &'a [String],
     labels: HashMap<String, usize>,
+    label_positions: Vec<usize>,
     incoming: HashMap<usize, Vec<usize>>,
     uses: HashMap<String, (usize, usize)>,
     declarations: Vec<Option<String>>,
@@ -258,9 +259,12 @@ impl<'a> Graph<'a> {
                 }
             }
         }
+        let mut label_positions: Vec<usize> = labels.values().copied().collect();
+        label_positions.sort_unstable();
         Self {
             lines,
             labels,
+            label_positions,
             incoming,
             uses,
             scopes,
@@ -278,10 +282,21 @@ impl<'a> Graph<'a> {
 
     /// The entry label can have incoming edges from outside; every other label must be local.
     fn single_entry(&self, region: Range<usize>, entry: Option<usize>) -> bool {
-        self.labels
-            .values()
-            .filter(|&&at| region.contains(&at) && Some(at) != entry)
-            .all(|at| self.incoming.get(at).is_none_or(|sources| sources.iter().all(|source| region.contains(source))))
+        let lo = self.label_positions.partition_point(|&at| at < region.start);
+        for &at in &self.label_positions[lo..] {
+            if at >= region.end {
+                break;
+            }
+            if Some(at) == entry {
+                continue;
+            }
+            if let Some(sources) = self.incoming.get(&at) {
+                if !sources.iter().all(|source| region.contains(source)) {
+                    return false;
+                }
+            }
+        }
+        true
     }
 
     fn same_scope(&self, a: usize, b: usize) -> bool {
@@ -443,14 +458,9 @@ impl<'a> Graph<'a> {
         {
             return None;
         }
-        let reserved: std::collections::HashSet<_> = self
-            .lines
-            .iter()
-            .flat_map(|line| tokens(line).into_iter().map(|r| line[r].trim_start_matches('@').to_owned()))
-            .collect();
         let mut name = "branchSelected".to_owned();
         let mut suffix = 2;
-        while reserved.contains(&name) {
+        while self.uses.contains_key(&name) {
             name = format!("branchSelected{suffix}");
             suffix += 1;
         }
@@ -721,16 +731,23 @@ pub(super) fn recover(lines: Vec<String>) -> Vec<String> {
     output.extend_from_slice(&lines[end..]);
     // An unconditional jump to the immediately following label has no observable operation.
     // Do not remove conditional jumps here: evaluating their condition can have effects.
-    let redundant: Vec<_> = output
-        .windows(2)
-        .enumerate()
-        .filter_map(|(i, pair)| {
-            let target = pair[0].trim().strip_prefix("goto ")?.strip_suffix(';')?;
-            (label(&pair[1]) == Some(target)).then_some(i)
-        })
-        .collect();
-    for index in redundant.into_iter().rev() {
-        output.remove(index);
+    let mut keep = vec![true; output.len()];
+    let mut any_dropped = false;
+    for i in 0..output.len().saturating_sub(1) {
+        if let Some(target) = output[i].trim().strip_prefix("goto ").and_then(|s| s.strip_suffix(';')) {
+            if label(&output[i + 1]) == Some(target) {
+                keep[i] = false;
+                any_dropped = true;
+            }
+        }
+    }
+    if any_dropped {
+        let mut idx = 0;
+        output.retain(|_| {
+            let k = keep[idx];
+            idx += 1;
+            k
+        });
     }
     // Labels whose only incoming edges were consumed by a structured region are now unnecessary.
     let mut referenced = HashMap::<String, usize>::new();

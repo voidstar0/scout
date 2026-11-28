@@ -227,7 +227,10 @@ pub fn translate(
     let mut emitter = Emitter::new(program, symbols, dependencies);
     if (settings.source || settings.collect_source_types) && !settings.raw {
         let mut listing = Vec::new();
-        emitter.listing(&instructions, &mut listing, options)?;
+        {
+            let _p = crate::profile::span("driver.emitter_listing");
+            emitter.listing(&instructions, &mut listing, options)?;
+        }
         let listing = String::from_utf8(listing).map_err(|e| Error::new(e.to_string()))?;
         let modref = |identifier, pc, index, arity| {
             if std::env::var_os("SC_NO_MODREF").is_some() {
@@ -265,15 +268,18 @@ pub fn translate(
         };
         let script_name =
             symbols.hash_names.get(program.identifier).or_else(|| std::path::Path::new(&source).file_stem()?.to_str());
-        let (text, stats) = crate::source::convert_with_modref(
-            &listing,
-            program,
-            &symbols.roles,
-            &settings.source_names,
-            script_name,
-            &modref,
-            &native_modref,
-        );
+        let (text, stats) = {
+            let _p = crate::profile::span("driver.source_convert");
+            crate::source::convert_with_modref(
+                &listing,
+                program,
+                &symbols.roles,
+                &settings.source_names,
+                script_name,
+                &modref,
+                &native_modref,
+            )
+        };
         if std::env::var_os("SC_SOURCE_STATS").is_some() {
             eprintln!(
                 "source-view {:08X}: functions {} converted {} partial {} verbatim {} unrecognised {} names used {}",

@@ -154,6 +154,9 @@ struct Fold {
 /// are folded. Reads of captured locals may repeat; writes, ref escapes and ambiguous syntax
 /// refuse the complete candidate. This pass never changes function or native signatures.
 pub(crate) fn recover(lines: Vec<String>, definitions: &mut Definitions) -> Vec<String> {
+    if !lines.iter().any(|line| line.contains("VmValues ")) {
+        return lines;
+    }
     if lines.iter().any(|line| {
         !line.is_ascii()
             || line.contains("$\"")
@@ -162,18 +165,6 @@ pub(crate) fn recover(lines: Vec<String>, definitions: &mut Definitions) -> Vec<
             || line.contains("\"\"\"")
             || line.find("/*").is_some_and(|at| !line[at + 2..].contains("*/"))
     }) {
-        return lines;
-    }
-    let mut names: HashSet<String> = lines
-        .iter()
-        .flat_map(|line| {
-            tokens(line).into_iter().filter_map(|span| {
-                identifier(line[span.clone()].trim_start_matches('@'))
-                    .then(|| line[span].trim_start_matches('@').to_owned())
-            })
-        })
-        .collect();
-    if definitions.name.as_ref().is_some_and(|name| names.contains(name)) {
         return lines;
     }
     let mut folds = Vec::new();
@@ -187,6 +178,18 @@ pub(crate) fn recover(lines: Vec<String>, definitions: &mut Definitions) -> Vec<
         }
     }
     if folds.is_empty() {
+        return lines;
+    }
+    let mut names: HashSet<String> = lines
+        .iter()
+        .flat_map(|line| {
+            tokens(line).into_iter().filter_map(|span| {
+                identifier(line[span.clone()].trim_start_matches('@'))
+                    .then(|| line[span].trim_start_matches('@').to_owned())
+            })
+        })
+        .collect();
+    if definitions.name.as_ref().is_some_and(|name| names.contains(name)) {
         return lines;
     }
     let helper = definitions.name.get_or_insert_with(|| available("PairValues", &names)).clone();
@@ -735,6 +738,9 @@ fn match_pair(lines: &[String], start: usize) -> Option<Fold> {
     }
     let end = capture_at + 2;
     for (at, line) in lines.iter().enumerate() {
+        if !line.contains(buffer) && !line.contains(&words[0]) && !line.contains(&words[1]) {
+            continue;
+        }
         for span in variable_tokens(line) {
             let name = line[span.clone()].trim_start_matches('@');
             if name == buffer && !(start..end).contains(&at) {

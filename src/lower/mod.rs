@@ -115,7 +115,13 @@ struct EmittedHelpers {
     presentation: presentation::Definitions,
     dispatcher_methods: BTreeSet<u64>,
     hash_constants: BTreeMap<(u64, bool), hash_constants::HashConstant>,
+    hash_bits_count: usize,
+    hash_bits_cache: HashMap<String, u64>,
     native_wrappers: BTreeMap<(u64, u64, u64), named::NativeWrapper>,
+    native_modref_count: usize,
+    native_modref_cache: HashMap<String, Arc<Vec<modref::Use>>>,
+    registered_vehicle_preset: bool,
+    registered_pair_keys: HashSet<(u64, u64, u64)>,
 }
 
 /// Per-function emission state reset before lowering each function body.
@@ -228,6 +234,7 @@ impl<'a> Emitter<'a> {
         options: ListingOptions,
     ) -> Result<()> {
         if !self.probing_elements {
+            let _p = crate::profile::span("lower.prove_element_slots");
             self.element_slots = self.prove_element_slots(instructions, options)?;
         }
         self.readable = !options.raw;
@@ -268,6 +275,7 @@ impl<'a> Emitter<'a> {
             }
         }
         if self.readable {
+            let _p = crate::profile::span("lower.finish_script");
             self.finish_script(&mut functions);
         }
         for lines in &functions {
@@ -279,6 +287,7 @@ impl<'a> Emitter<'a> {
         writeln!(out, "}}")?;
 
         if self.readable && std::env::var_os("SC_NO_PRESENTATION").is_none() {
+            let _p = crate::profile::span("lower.wrap_and_type_spellings");
             let text = String::from_utf8(buffer).expect("the listing is assembled from Rust strings");
             let text = presentation::wrap_comments(&presentation::shorten_type_hashes(&text), pipeline::COMMENT_WRAP_WIDTH);
             self.write_type_spellings(target, &text, options.source_input)?;

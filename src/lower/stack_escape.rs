@@ -759,13 +759,15 @@ impl<'a> Model<'a> {
         {
             return Some(());
         }
-        let spans = tokens(text);
-        if spans.iter().any(|r| matches!(&text[r.clone()], "ref" | "out" | "in" | "__makeref")) {
-            // Other arrays/ref cells cannot alias these fresh buffers unless a tracked address reaches them.
-            if spans.iter().any(|r| {
-                self.buffers.iter().any(|b| b.name == &text[r.clone()]) || self.refs.contains_key(&text[r.clone()])
-            }) {
-                return None;
+        if text.contains("ref") || text.contains("out") || text.contains("in") {
+            let spans = tokens(text);
+            if spans.iter().any(|r| matches!(&text[r.clone()], "ref" | "out" | "in" | "__makeref")) {
+                // Other arrays/ref cells cannot alias these fresh buffers unless a tracked address reaches them.
+                if spans.iter().any(|r| {
+                    self.buffers.iter().any(|b| b.name == &text[r.clone()]) || self.refs.contains_key(&text[r.clone()])
+                }) {
+                    return None;
+                }
             }
         }
         if let Some((lhs, rhs)) = statement_assignment(text) {
@@ -797,26 +799,61 @@ impl<'a> Model<'a> {
         self.evaluate(expr, state)?;
         Some(())
     }
-    fn prove(&mut self) -> Option<Vec<Option<State>>> {
-        if self.lines.is_empty() {
-            return Some(Vec::new());
+    fn prove(&mut self) -> Option<(Vec<Range<usize>>, Vec<Option<State>>)> {
+        let count = self.lines.len();
+        if count == 0 {
+            return Some((Vec::new(), Vec::new()));
         }
-        let mut input: Vec<Option<State>> = vec![None; self.lines.len()];
+        let mut in_degree = vec![0u32; count];
+        for succs in &self.successors {
+            for &next in succs {
+                in_degree[next] += 1;
+            }
+        }
+        let mut block_of = vec![0usize; count];
+        let mut blocks: Vec<Range<usize>> = Vec::new();
+        let mut start = 0;
+        for i in 1..count {
+            let is_leader = in_degree[i] != 1 || self.successors[i - 1].as_slice() != [i];
+            if is_leader {
+                let bid = blocks.len();
+                blocks.push(start..i);
+                for slot in &mut block_of[start..i] {
+                    *slot = bid;
+                }
+                start = i;
+            }
+        }
+        let last_bid = blocks.len();
+        blocks.push(start..count);
+        for slot in &mut block_of[start..count] {
+            *slot = last_bid;
+        }
+        let nblocks = blocks.len();
+        let block_succs: Vec<Vec<usize>> = blocks
+            .iter()
+            .map(|range| self.successors[range.end - 1].iter().map(|&next| block_of[next]).collect())
+            .collect();
+        let mut input: Vec<Option<State>> = vec![None; nblocks];
         input[0] = Some(State::new());
-        let mut queue = VecDeque::from([0]);
-        let mut queued = HashSet::from([0]);
-        let mut count = 0;
-        while let Some(index) = queue.pop_front() {
-            queued.remove(&index);
-            count += 1;
-            if count > self.lines.len() * 64 {
+        let mut queue = VecDeque::from([0usize]);
+        let mut queued = vec![false; nblocks];
+        queued[0] = true;
+        let mut steps = 0usize;
+        let limit = count * 64;
+        while let Some(b) = queue.pop_front() {
+            queued[b] = false;
+            steps += blocks[b].len();
+            if steps > limit {
                 return None;
             }
-            let mut state = input[index].clone()?;
-            self.transfer(index, &mut state)?;
-            for &next in &self.successors[index] {
+            let mut state = input[b].clone()?;
+            for index in blocks[b].clone() {
+                self.transfer(index, &mut state)?;
+            }
+            for &next_b in &block_succs[b] {
                 let mut changed = false;
-                if let Some(target) = input[next].as_mut() {
+                if let Some(target) = input[next_b].as_mut() {
                     for (key, value) in target.iter_mut() {
                         if !state.contains_key(key) {
                             changed |= value.insert(EXTERNAL);
@@ -829,27 +866,28 @@ impl<'a> Model<'a> {
                         changed |= old != into.len();
                     }
                 } else {
-                    input[next] = Some(state.clone());
+                    input[next_b] = Some(state.clone());
                     changed = true;
                 }
-                if changed && queued.insert(next) {
-                    queue.push_back(next);
+                if changed && !queued[next_b] {
+                    queued[next_b] = true;
+                    queue.push_back(next_b);
                 }
             }
         }
-        Some(input)
+        Some((blocks, input))
     }
-    fn effects(&mut self, states: &[Option<State>]) -> Option<Vec<Option<Effects>>> {
-        let mut effects = Vec::with_capacity(states.len());
-        for (index, state) in states.iter().enumerate() {
-            if let Some(state) = state {
+    fn effects(&mut self, blocks: &[Range<usize>], states: &[Option<State>]) -> Option<Vec<Option<Effects>>> {
+        let mut effects = vec![None; self.lines.len()];
+        for (range, state) in blocks.iter().zip(states) {
+            if let Some(mut state) = state.clone() {
                 // Record once using the converged input state. Recording during the worklist
                 // would mistake an early singleton pointer for a definite final destination.
-                self.recording = Some(Effects::default());
-                self.transfer(index, &mut state.clone())?;
-                effects.push(self.recording.take());
-            } else {
-                effects.push(None);
+                for index in range.clone() {
+                    self.recording = Some(Effects::default());
+                    self.transfer(index, &mut state)?;
+                    effects[index] = self.recording.take();
+                }
             }
         }
         Some(effects)
@@ -933,35 +971,86 @@ impl<'a> Model<'a> {
 
         // Only plain copies of immutable VmValues/constants are removable. Memory calls,
         // barriers, address creation, and every potentially effectful RHS stay in place.
-        let mut live = vec![HashSet::<String>::new(); output.len()];
+        let mut key_ids: HashMap<&str, usize> = HashMap::new();
+        fn intern<'a>(key_ids: &mut HashMap<&'a str, usize>, k: &'a str) {
+            let next_id = key_ids.len();
+            key_ids.entry(k).or_insert(next_id);
+        }
+        for d in deletable.iter().flatten() {
+            intern(&mut key_ids, d.as_str());
+        }
+        for eff in effects.iter().flatten() {
+            for k in &eff.kills {
+                intern(&mut key_ids, k.as_str());
+            }
+            for k in &eff.direct_reads {
+                intern(&mut key_ids, k.as_str());
+            }
+            for k in &eff.memory_reads {
+                intern(&mut key_ids, k.as_str());
+            }
+        }
+        let nkeys = key_ids.len();
+        let words = nkeys.div_ceil(64).max(1);
+        let del_id: Vec<Option<usize>> = deletable.iter().map(|d| d.as_deref().map(|k| key_ids[k])).collect();
+        let mut kill_bits = vec![vec![0u64; words]; output.len()];
+        let mut read_bits = vec![vec![0u64; words]; output.len()];
+        for (i, eff) in effects.iter().enumerate() {
+            let Some(eff) = eff else { continue };
+            for k in &eff.kills {
+                let id = key_ids[k.as_str()];
+                kill_bits[i][id / 64] |= 1u64 << (id % 64);
+            }
+            for k in eff.direct_reads.iter().chain(&eff.memory_reads) {
+                let id = key_ids[k.as_str()];
+                read_bits[i][id / 64] |= 1u64 << (id % 64);
+            }
+        }
+        let mut predecessors = vec![Vec::new(); output.len()];
+        for (index, succs) in self.successors.iter().enumerate() {
+            for &succ in succs {
+                predecessors[succ].push(index);
+            }
+        }
+        let mut live = vec![vec![0u64; words]; output.len()];
         let mut dead = vec![false; output.len()];
-        let mut changed = true;
-        let mut passes = 0;
-        while changed {
-            passes += 1;
-            if passes > output.len().max(1) * 2 {
+        let mut queue: VecDeque<usize> = (0..output.len()).rev().filter(|&i| effects[i].is_some()).collect();
+        let mut queued = vec![false; output.len()];
+        for &i in &queue {
+            queued[i] = true;
+        }
+        let mut next_buf = vec![0u64; words];
+        let mut pops = 0usize;
+        let max_pops = output.len().max(1) * 256;
+        while let Some(index) = queue.pop_front() {
+            queued[index] = false;
+            pops += 1;
+            if pops > max_pops {
                 // Copy substitution is already valid, but a nonconvergent liveness result
                 // must not remove anything.
                 return output;
             }
-            changed = false;
-            for index in (0..output.len()).rev() {
-                let Some(effect) = &effects[index] else {
-                    continue;
-                };
-                let mut next: HashSet<_> =
-                    self.successors[index].iter().flat_map(|&successor| live[successor].iter().cloned()).collect();
-                dead[index] = deletable[index].as_ref().is_some_and(|key| !next.contains(key));
-                for key in &effect.kills {
-                    next.remove(key);
+            next_buf.fill(0);
+            for &successor in &self.successors[index] {
+                for w in 0..words {
+                    next_buf[w] |= live[successor][w];
                 }
-                if !dead[index] {
-                    next.extend(effect.direct_reads.iter().cloned());
-                    next.extend(effect.memory_reads.iter().cloned());
+            }
+            let is_dead = del_id[index].is_some_and(|id| (next_buf[id / 64] & (1u64 << (id % 64))) == 0);
+            dead[index] = is_dead;
+            for w in 0..words {
+                next_buf[w] &= !kill_bits[index][w];
+                if !is_dead {
+                    next_buf[w] |= read_bits[index][w];
                 }
-                if next != live[index] {
-                    live[index] = next;
-                    changed = true;
+            }
+            if next_buf != live[index] {
+                live[index].copy_from_slice(&next_buf);
+                for &pred in &predecessors[index] {
+                    if effects[pred].is_some() && !queued[pred] {
+                        queued[pred] = true;
+                        queue.push_back(pred);
+                    }
                 }
             }
         }
@@ -1145,10 +1234,10 @@ pub(super) fn recover_with_effects(lines: Vec<String>, native_effects: &[NativeO
     let Some(mut model) = Model::new(&lines, native_effects) else {
         return lines;
     };
-    let Some(states) = model.prove() else {
+    let Some((blocks, states)) = model.prove() else {
         return lines;
     };
-    let Some(effects) = model.effects(&states) else {
+    let Some(effects) = model.effects(&blocks, &states) else {
         return lines;
     };
     let Some(output) = model.rewrite() else {
@@ -1415,8 +1504,8 @@ mod tests {
         let lines: Vec<_> = code.lines().map(str::to_owned).collect();
         let summaries = native_effects();
         let mut model = Model::new(&lines, &summaries).unwrap();
-        let states = model.prove().unwrap();
-        let effects = model.effects(&states).unwrap();
+        let (blocks, states) = model.prove().unwrap();
+        let effects = model.effects(&blocks, &states).unwrap();
         let call = lines.iter().position(|line| line.starts_with("Natives.Record160(")).unwrap();
         let effect = effects[call].as_ref().unwrap();
         assert_eq!(effect.memory_writes.len(), 20);
@@ -1459,8 +1548,8 @@ mod tests {
         let lines: Vec<_> = code.lines().map(str::to_owned).collect();
         let summaries = native_effects();
         let mut model = Model::new(&lines, &summaries).unwrap();
-        let states = model.prove().unwrap();
-        let effects = model.effects(&states).unwrap();
+        let (blocks, states) = model.prove().unwrap();
+        let effects = model.effects(&blocks, &states).unwrap();
         let call = lines.iter().position(|l| l.starts_with("Natives.Placement")).unwrap();
         let effect = effects[call].as_ref().unwrap();
         assert_eq!(effect.memory_writes.len(), 4);
@@ -1468,9 +1557,14 @@ mod tests {
         let old_pointer = source(native_cases()[7]);
         let lines: Vec<_> = old_pointer.lines().map(str::to_owned).collect();
         let mut model = Model::new(&lines, &summaries).unwrap();
-        let states = model.prove().unwrap();
+        let (blocks, states) = model.prove().unwrap();
         let after = lines.iter().position(|l| l.starts_with("store_ref(stack[1]")).unwrap();
-        let value = states[after].as_ref().unwrap().get(&cell(1, 1)).unwrap();
+        let block_idx = blocks.iter().position(|r| r.contains(&after)).unwrap();
+        let mut state = states[block_idx].clone().unwrap();
+        for index in blocks[block_idx].start..after {
+            model.transfer(index, &mut state).unwrap();
+        }
+        let value = state.get(&cell(1, 1)).unwrap();
         assert!(value.contains(&EXTERNAL));
         assert!(value.contains(&Address { buffer: 0, offset: 8 }));
     }

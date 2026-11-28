@@ -15,6 +15,7 @@ pub mod native_modref;
 pub mod natives;
 pub mod op;
 pub mod opcodes;
+pub mod profile;
 pub mod program;
 pub mod roles;
 pub mod rpf;

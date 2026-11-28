@@ -289,6 +289,9 @@ fn role(
 
 /// Apply once to an already structured, per-function listing, after expr_simplify::simplify.
 pub(crate) fn recover(mut lines: Vec<String>, definitions: &mut Definitions) -> Vec<String> {
+    if !lines.iter().any(|line| line.contains("\"array_")) {
+        return lines;
+    }
     let mut reserved: HashSet<String> = lines
         .iter()
         .flat_map(|line| {

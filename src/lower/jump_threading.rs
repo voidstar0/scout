@@ -18,7 +18,7 @@
 //! Purity is a whitelist: literals, `Hashes.X`, variables, the `as_*` conversions, lossless
 //! casts, comparisons, bit operations, and arithmetic or narrowing casts only inside
 //! `unchecked(...)`. Division, indexing, member access, loads and calls are never pure.
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ops::Range;
 
 use super::copy_prop::{self, assignment, label, member, Model};
@@ -252,14 +252,14 @@ fn classify(line: &str, model: &Model) -> Class {
     if assign.reference {
         return if assign.rhs.starts_with("ref ") { nothing } else { Class::Observer { def: None } };
     }
-    let def = model.ids.get(&assign.lhs).copied();
+    let def = model.ids.get(assign.lhs).copied();
     if def.is_none() {
         return Class::Observer { def: None };
     }
-    if address_form(&assign.rhs) {
+    if address_form(assign.rhs) {
         return Class::Neutral { def, reads: Vec::new(), removable: true };
     }
-    match pure(&assign.rhs, model) {
+    match pure(assign.rhs, model) {
         Some(reads) => Class::Neutral { def, reads, removable: true },
         None => Class::Observer { def },
     }
@@ -304,8 +304,9 @@ fn storage(model: &Model) -> Vec<Storage> {
         .collect()
 }
 
-/// Backward liveness of plain locals and array cells; returns the live set after each line.
-fn live_after(model: &Model, lines: &[String], classes: &[Class], kinds: &[Storage]) -> Vec<Vec<u64>> {
+/// Backward liveness of plain locals and array cells; returns whether each line's defined
+/// variable (if any) is live immediately after that line.
+fn def_live_after(model: &Model, lines: &[String], classes: &[Class], kinds: &[Storage]) -> Vec<bool> {
     let words = model.variables.len().div_ceil(64).max(1);
     let mut memory = vec![0u64; words];
     for (id, kind) in kinds.iter().enumerate() {
@@ -340,46 +341,68 @@ fn live_after(model: &Model, lines: &[String], classes: &[Class], kinds: &[Stora
         }
     };
     let mut live_in = vec![vec![0u64; words]; model.blocks.len()];
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for b in (0..model.blocks.len()).rev() {
-            let block = &model.blocks[b];
-            let mut live = if block.successors.is_empty() { memory.clone() } else { vec![0u64; words] };
+    let mut queue: VecDeque<usize> = (0..model.blocks.len()).rev().collect();
+    let mut queued = vec![true; model.blocks.len()];
+    let mut live = vec![0u64; words];
+    while let Some(b) = queue.pop_front() {
+        queued[b] = false;
+        let block = &model.blocks[b];
+        if block.successors.is_empty() {
+            live.copy_from_slice(&memory);
+        } else {
+            live.fill(0);
             for &next in &block.successors {
-                live.iter_mut().zip(&live_in[next]).for_each(|(l, n)| *l |= n);
+                for w in 0..words {
+                    live[w] |= live_in[next][w];
+                }
             }
-            for index in block.lines.clone().rev() {
-                transfer(index, &mut live);
-            }
-            if live != live_in[b] {
-                live_in[b] = live;
-                changed = true;
+        }
+        for index in block.lines.clone().rev() {
+            transfer(index, &mut live);
+        }
+        if live != live_in[b] {
+            live_in[b].copy_from_slice(&live);
+            for &pred in &model.predecessors[b] {
+                if !queued[pred] {
+                    queued[pred] = true;
+                    queue.push_back(pred);
+                }
             }
         }
     }
-    let mut after = vec![vec![0u64; words]; lines.len()];
+    let mut def_live = vec![true; lines.len()];
     for block in &model.blocks {
-        let mut live = if block.successors.is_empty() { memory.clone() } else { vec![0u64; words] };
-        for &next in &block.successors {
-            live.iter_mut().zip(&live_in[next]).for_each(|(l, n)| *l |= n);
+        if block.successors.is_empty() {
+            live.copy_from_slice(&memory);
+        } else {
+            live.fill(0);
+            for &next in &block.successors {
+                for w in 0..words {
+                    live[w] |= live_in[next][w];
+                }
+            }
         }
         for index in block.lines.clone().rev() {
-            after[index] = live.clone();
+            match &classes[index] {
+                Class::Neutral { def: Some(id), removable: true, .. } | Class::Observer { def: Some(id) } => {
+                    def_live[index] = bit(&live, *id);
+                }
+                _ => {}
+            }
             transfer(index, &mut live);
         }
     }
-    after
+    def_live
 }
 
 /// Remove stores nothing can read. A pure store disappears; a dead store into an array cell
 /// whose right-hand side has effects keeps that evaluation as a discard.
-fn remove_dead_stores(lines: Vec<String>, summary: &mut Summary) -> Vec<String> {
-    let Some(model) = Model::new(&lines) else { return lines };
-    let kinds = storage(&model);
-    let classes: Vec<Class> = lines.iter().map(|line| classify(line, &model)).collect();
-    let after = live_after(&model, &lines, &classes, &kinds);
+fn remove_dead_stores(lines: Vec<String>, model: &Model, summary: &mut Summary) -> (Vec<String>, bool) {
+    let kinds = storage(model);
+    let classes: Vec<Class> = lines.iter().map(|line| classify(line, model)).collect();
+    let def_live = def_live_after(model, &lines, &classes, &kinds);
     let mut output = Vec::with_capacity(lines.len());
+    let mut changed = false;
     for (index, line) in lines.iter().enumerate() {
         let (def, removable) = match &classes[index] {
             Class::Neutral { def: Some(id), removable: true, .. } => (*id, true),
@@ -389,7 +412,7 @@ fn remove_dead_stores(lines: Vec<String>, summary: &mut Summary) -> Vec<String> 
                 continue;
             }
         };
-        if kinds[def] == Storage::Unknown || bit(&after[index], def) {
+        if kinds[def] == Storage::Unknown || def_live[index] {
             output.push(line.clone());
             continue;
         }
@@ -400,6 +423,7 @@ fn remove_dead_stores(lines: Vec<String>, summary: &mut Summary) -> Vec<String> 
             (Some(kind), true) => {
                 output.push(format!("{indent}{kind} {} = default;", assign.lhs));
                 summary.dead_local_stores += 1;
+                changed = true;
             }
             (None, true) => {
                 if kinds[def] == Storage::Plain {
@@ -407,15 +431,17 @@ fn remove_dead_stores(lines: Vec<String>, summary: &mut Summary) -> Vec<String> 
                 } else {
                     summary.dead_cell_stores += 1;
                 }
+                changed = true;
             }
             (None, false) => {
                 output.push(format!("{indent}_ = {};", assign.rhs));
                 summary.discarded_cell_results += 1;
+                changed = true;
             }
             (Some(_), false) => output.push(line.clone()),
         }
     }
-    output
+    (output, changed)
 }
 
 fn reachable_lines(model: &Model, count: usize) -> Vec<bool> {
@@ -441,7 +467,7 @@ fn reachable_lines(model: &Model, count: usize) -> Vec<bool> {
 struct Reaching {
     statement: Vec<usize>,
     by_variable: Vec<Vec<usize>>,
-    at_line: HashMap<usize, usize>,
+    at_line: Vec<usize>,
     block_in: Vec<Vec<u64>>,
 }
 
@@ -450,44 +476,71 @@ impl Reaching {
         let variables = model.variables.len();
         let mut statement = vec![usize::MAX; variables];
         let mut by_variable: Vec<Vec<usize>> = (0..variables).map(|v| vec![v]).collect();
-        let mut at_line = HashMap::new();
+        let mut at_line = vec![usize::MAX; model.statements.len()];
         for (index, s) in model.statements.iter().enumerate() {
             if let Some(id) = s.definition.filter(|&id| s.assignment && kinds[id] == Storage::Plain) {
-                at_line.insert(index, statement.len());
+                at_line[index] = statement.len();
                 by_variable[id].push(statement.len());
                 statement.push(index);
             }
         }
         let words = statement.len().div_ceil(64).max(1);
-        let mut block_in = vec![vec![0u64; words]; model.blocks.len()];
-        if !block_in.is_empty() {
-            (0..variables).for_each(|v| set(&mut block_in[0], v));
-        }
-        let mut reaching = Self { statement, by_variable, at_line, block_in };
-        let mut block_out = vec![vec![0u64; words]; model.blocks.len()];
-        let mut changed = true;
-        while changed {
-            changed = false;
-            for b in 0..model.blocks.len() {
-                let mut current = reaching.block_in[b].clone();
-                for &pred in &model.predecessors[b] {
-                    current.iter_mut().zip(&block_out[pred]).for_each(|(c, o)| *c |= o);
-                }
-                reaching.block_in[b] = current.clone();
-                for index in model.blocks[b].lines.clone() {
-                    reaching.apply(model, index, &mut current);
-                }
-                if current != block_out[b] {
-                    block_out[b] = current;
-                    changed = true;
+        let nblocks = model.blocks.len();
+        // Precompute per-block (gen, keep = !kill) bitsets once.
+        let mut gen = vec![vec![0u64; words]; nblocks];
+        let mut keep = vec![vec![!0u64; words]; nblocks];
+        for (b, block) in model.blocks.iter().enumerate() {
+            for index in block.lines.clone() {
+                let def = at_line[index];
+                if def != usize::MAX {
+                    let id = model.statements[index].definition.expect("definition statement");
+                    for &other in &by_variable[id] {
+                        unset(&mut keep[b], other);
+                        unset(&mut gen[b], other);
+                    }
+                    set(&mut gen[b], def);
                 }
             }
         }
-        reaching
+        let mut block_in = vec![vec![0u64; words]; nblocks];
+        let mut block_out = vec![vec![0u64; words]; nblocks];
+        let mut queue: VecDeque<usize> = (0..nblocks).collect();
+        let mut queued = vec![true; nblocks];
+        let mut computed = vec![false; nblocks];
+        let mut in_buf = vec![0u64; words];
+        let mut out_buf = vec![0u64; words];
+        while let Some(b) = queue.pop_front() {
+            queued[b] = false;
+            in_buf.fill(0);
+            if b == 0 {
+                (0..variables).for_each(|v| set(&mut in_buf, v));
+            }
+            for &pred in &model.predecessors[b] {
+                for w in 0..words {
+                    in_buf[w] |= block_out[pred][w];
+                }
+            }
+            block_in[b].copy_from_slice(&in_buf);
+            for w in 0..words {
+                out_buf[w] = (in_buf[w] & keep[b][w]) | gen[b][w];
+            }
+            let first = !std::mem::replace(&mut computed[b], true);
+            if first || out_buf != block_out[b] {
+                block_out[b].copy_from_slice(&out_buf);
+                for &next in &model.blocks[b].successors {
+                    if !queued[next] {
+                        queued[next] = true;
+                        queue.push_back(next);
+                    }
+                }
+            }
+        }
+        Self { statement, by_variable, at_line, block_in }
     }
 
     fn apply(&self, model: &Model, index: usize, current: &mut [u64]) {
-        if let Some(&definition) = self.at_line.get(&index) {
+        let definition = self.at_line[index];
+        if definition != usize::MAX {
             let id = model.statements[index].definition.expect("definition statement");
             for &other in &self.by_variable[id] {
                 unset(current, other);
@@ -498,8 +551,10 @@ impl Reaching {
 
     /// Calls `visit(line, definitions reaching the start of that line)` for every line.
     fn walk(&self, model: &Model, mut visit: impl FnMut(usize, &[u64])) {
+        let words = self.statement.len().div_ceil(64).max(1);
+        let mut current = vec![0u64; words];
         for (b, block) in model.blocks.iter().enumerate() {
-            let mut current = self.block_in[b].clone();
+            current.copy_from_slice(&self.block_in[b]);
             for index in block.lines.clone() {
                 visit(index, &current);
                 self.apply(model, index, &mut current);
@@ -561,7 +616,7 @@ fn vm_value_destination(line: &str, range: &Range<usize>, typed: &HashSet<String
     let after = line[range.end..].trim_start();
     if before.ends_with(" =") && after == ";" {
         // The whole right-hand side of an assignment to a VmValue variable.
-        return assignment(line).is_some_and(|a| !a.reference && typed.contains(&a.lhs));
+        return assignment(line).is_some_and(|a| !a.reference && typed.contains(a.lhs));
     }
     if !(before.ends_with('(') || before.ends_with(',')) || !(after.starts_with(',') || after.starts_with(')')) {
         return false;
@@ -644,9 +699,8 @@ fn low_bits_operand(expression: &str) -> Option<&str> {
 }
 
 /// Forward pure expressions from their only reaching definition to their uses.
-fn forward_expressions(lines: Vec<String>, summary: &mut Summary) -> Vec<String> {
-    let Some(model) = Model::new(&lines) else { return lines };
-    let kinds = storage(&model);
+fn forward_expressions(lines: Vec<String>, model: &Model, summary: &mut Summary) -> (Vec<String>, bool) {
+    let kinds = storage(model);
     let typed = vm_values(&lines);
     // Candidate definitions: `x = E;` with x a plain VmValue local and E pure over plain locals.
     let mut candidates: HashMap<usize, (String, Vec<usize>)> = HashMap::new();
@@ -655,106 +709,180 @@ fn forward_expressions(lines: Vec<String>, summary: &mut Summary) -> Vec<String>
         let Some(id) = s.definition.filter(|&id| s.assignment && kinds[id] == Storage::Plain) else { continue };
         let Some(assign) = assignment(line) else { continue };
         // Temporaries are left to `expr_prop`, which knows their static types.
-        if !typed.contains(&assign.lhs) || temporary_name(&assign.lhs) || atom(&assign.rhs) || assign.rhs == "default" {
+        if !typed.contains(assign.lhs) || temporary_name(assign.lhs) || atom(assign.rhs) || assign.rhs == "default" {
             continue;
         }
-        let Some(reads) = pure(&assign.rhs, &model) else { continue };
+        let Some(reads) = pure(assign.rhs, model) else { continue };
         if reads.iter().any(|&r| r == id || kinds[r] != Storage::Plain) {
             continue;
         }
-        candidates.insert(index, (assign.rhs, reads));
+        candidates.insert(index, (assign.rhs.to_owned(), reads));
     }
     if candidates.is_empty() {
-        return lines;
+        return (lines, false);
     }
     // Uses reached by each definition, counted over the whole function.
-    let reaching = Reaching::new(&model, &kinds);
+    let reaching = Reaching::new(model, &kinds);
     let mut reached = vec![0usize; reaching.statement.len()];
-    reaching.walk(&model, |index, current| {
-        for (_, id) in read_tokens(&lines[index], &model) {
-            if kinds[id] == Storage::Plain {
-                reaching.of(id, current).into_iter().for_each(|d| reached[d] += 1);
+    reaching.walk(model, |index, current| {
+        if lines[index].contains("in ") {
+            for (_, id) in read_tokens(&lines[index], model) {
+                if kinds[id] == Storage::Plain {
+                    reaching.of(id, current).into_iter().for_each(|d| reached[d] += 1);
+                }
+            }
+        } else {
+            for &id in &model.statements[index].uses {
+                if kinds[id] == Storage::Plain {
+                    reaching.of(id, current).into_iter().for_each(|d| reached[d] += 1);
+                }
             }
         }
     });
     // Available expressions: variable -> defining line, valid while no operand was reassigned.
-    type Facts = BTreeMap<usize, usize>;
-    let transfer = |facts: &mut Facts, index: usize| {
-        let s = &model.statements[index];
-        if let Some(id) = s.definition {
-            facts.remove(&id);
-            facts.retain(|_, line| !candidates[line].1.contains(&id));
-            if s.assignment && candidates.contains_key(&index) {
-                facts.insert(id, index);
+    let nvars = model.variables.len();
+    #[derive(Clone, PartialEq, Eq)]
+    struct ExprFacts {
+        values: Vec<usize>,
+        len: usize,
+    }
+    impl ExprFacts {
+        fn new(nvars: usize) -> Self {
+            Self { values: vec![usize::MAX; nvars], len: 0 }
+        }
+        #[inline]
+        fn is_empty(&self) -> bool {
+            self.len == 0
+        }
+        #[inline]
+        fn set(&mut self, id: usize, line: usize) {
+            if self.values[id] == usize::MAX {
+                self.len += 1;
+            }
+            self.values[id] = line;
+        }
+        #[inline]
+        fn remove(&mut self, id: usize) {
+            if self.values[id] != usize::MAX {
+                self.values[id] = usize::MAX;
+                self.len -= 1;
             }
         }
-    };
-    let mut inputs: Vec<Option<Facts>> = vec![None; model.blocks.len()];
-    let mut outputs: Vec<Option<Facts>> = vec![None; model.blocks.len()];
-    if !inputs.is_empty() {
-        inputs[0] = Some(Facts::new());
+        fn intersect(&mut self, other: &Self) {
+            if self.len == 0 {
+                return;
+            }
+            if other.len == 0 {
+                self.values.fill(usize::MAX);
+                self.len = 0;
+                return;
+            }
+            for i in 0..self.values.len() {
+                if self.values[i] != usize::MAX && self.values[i] != other.values[i] {
+                    self.values[i] = usize::MAX;
+                    self.len -= 1;
+                }
+            }
+        }
     }
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for b in 0..model.blocks.len() {
-            let mut merged: Option<Facts> = if b == 0 { Some(Facts::new()) } else { None };
-            for &pred in &model.predecessors[b] {
-                if let Some(incoming) = &outputs[pred] {
-                    match &mut merged {
-                        None => merged = Some(incoming.clone()),
-                        Some(current) => current.retain(|key, value| incoming.get(key) == Some(value)),
+    let transfer = |facts: &mut ExprFacts, index: usize| {
+        let s = &model.statements[index];
+        if let Some(id) = s.definition {
+            facts.remove(id);
+            if facts.len != 0 {
+                for v in 0..nvars {
+                    let src = facts.values[v];
+                    if src != usize::MAX && candidates[&src].1.contains(&id) {
+                        facts.values[v] = usize::MAX;
+                        facts.len -= 1;
                     }
                 }
             }
-            let Some(mut facts) = merged else { continue };
-            inputs[b] = Some(facts.clone());
+            if s.assignment && candidates.contains_key(&index) {
+                facts.set(id, index);
+            }
+        }
+    };
+    let mut inputs: Vec<Option<ExprFacts>> = vec![None; model.blocks.len()];
+    let mut outputs: Vec<Option<ExprFacts>> = vec![None; model.blocks.len()];
+    if !inputs.is_empty() {
+        inputs[0] = Some(ExprFacts::new(nvars));
+        let mut queue = VecDeque::from([0usize]);
+        let mut queued = vec![false; model.blocks.len()];
+        queued[0] = true;
+        while let Some(b) = queue.pop_front() {
+            queued[b] = false;
+            let Some(mut facts) = inputs[b].clone() else { continue };
             for index in model.blocks[b].lines.clone() {
                 transfer(&mut facts, index);
             }
-            if outputs[b].as_ref() != Some(&facts) {
-                outputs[b] = Some(facts);
-                changed = true;
+            if outputs[b].as_ref() == Some(&facts) {
+                continue;
+            }
+            outputs[b] = Some(facts);
+            for &next in &model.blocks[b].successors {
+                let mut merged: Option<ExprFacts> = if next == 0 { Some(ExprFacts::new(nvars)) } else { None };
+                for &pred in &model.predecessors[next] {
+                    if let Some(incoming) = &outputs[pred] {
+                        match &mut merged {
+                            None => merged = Some(incoming.clone()),
+                            Some(current) => current.intersect(incoming),
+                        }
+                    }
+                }
+                if inputs[next] != merged {
+                    inputs[next] = merged;
+                    if !queued[next] {
+                        queued[next] = true;
+                        queue.push_back(next);
+                    }
+                }
             }
         }
     }
     let mut output = lines.clone();
+    let mut changed = false;
     for (b, block) in model.blocks.iter().enumerate() {
         let Some(mut facts) = inputs[b].clone() else { continue };
         for index in block.lines.clone() {
             let line = &lines[index];
-            for (range, id) in read_tokens(line, &model).into_iter().rev() {
-                let Some(&source) = facts.get(&id) else { continue };
-                let (expression, reads) = &candidates[&source];
-                let definition = reaching.at_line[&source];
-                let constant = reads.is_empty() && expression.len() <= CONSTANT_LIMIT;
-                if !(constant || reached[definition] == 1) || !vm_value_destination(line, &range, &typed) {
-                    continue;
+            if !facts.is_empty() && model.statements[index].uses.iter().any(|&id| facts.values[id] != usize::MAX) {
+                for (range, id) in read_tokens(line, model).into_iter().rev() {
+                    let source = facts.values[id];
+                    if source == usize::MAX {
+                        continue;
+                    }
+                    let (expression, reads) = &candidates[&source];
+                    let definition = reaching.at_line[source];
+                    let constant = reads.is_empty() && expression.len() <= CONSTANT_LIMIT;
+                    if !(constant || reached[definition] == 1) || !vm_value_destination(line, &range, &typed) {
+                        continue;
+                    }
+                    // `as_u32`/`as_i32` read the low 32 bits, which a widening round trip keeps.
+                    let low_reader = ["as_u32(", "as_i32("].iter().any(|f| line[..range.start].ends_with(f))
+                        && line[range.end..].starts_with(')');
+                    let inner = low_reader.then(|| low_bits_operand(expression)).flatten();
+                    output[index].replace_range(range, inner.unwrap_or(expression));
+                    summary.forwarded += 1;
+                    changed = true;
                 }
-                // `as_u32`/`as_i32` read the low 32 bits, which a widening round trip keeps.
-                let low_reader = ["as_u32(", "as_i32("].iter().any(|f| line[..range.start].ends_with(f))
-                    && line[range.end..].starts_with(')');
-                let inner = low_reader.then(|| low_bits_operand(expression)).flatten();
-                output[index].replace_range(range, inner.unwrap_or(expression));
-                summary.forwarded += 1;
             }
             transfer(&mut facts, index);
         }
     }
-    output
+    (output, changed)
 }
 
 /// Give every independent value of a reused plain local its own variable.
-fn split_values(lines: Vec<String>, summary: &mut Summary) -> Vec<String> {
-    let Some(model) = Model::new(&lines) else { return lines };
-    let kinds = storage(&model);
+fn split_values(lines: Vec<String>, model: &Model, summary: &mut Summary) -> (Vec<String>, bool) {
+    let kinds = storage(model);
     // Only locals declared once as `VmValue name = default;` are split.
     let mut declarations: HashMap<usize, usize> = HashMap::new();
     let mut declared_twice = HashSet::new();
     for (index, line) in lines.iter().enumerate() {
         if let Some(assign) = assignment(line).filter(|a| a.declaration.is_some() && !a.reference) {
-            if let Some(&id) = model.ids.get(&assign.lhs) {
-                let plain = assign.declaration.as_deref() == Some("VmValue") && assign.rhs == "default";
+            if let Some(&id) = model.ids.get(assign.lhs) {
+                let plain = assign.declaration == Some("VmValue") && assign.rhs == "default";
                 if !plain || declarations.insert(id, index).is_some() {
                     declared_twice.insert(id);
                 }
@@ -763,9 +891,9 @@ fn split_values(lines: Vec<String>, summary: &mut Summary) -> Vec<String> {
     }
     declarations.retain(|id, _| !declared_twice.contains(id) && kinds[*id] == Storage::Plain);
     if declarations.is_empty() {
-        return lines;
+        return (lines, false);
     }
-    let reaching = Reaching::new(&model, &kinds);
+    let reaching = Reaching::new(model, &kinds);
     let mut parent: Vec<usize> = (0..reaching.statement.len()).collect();
     fn find(parent: &mut [usize], mut x: usize) -> usize {
         while parent[x] != x {
@@ -775,11 +903,14 @@ fn split_values(lines: Vec<String>, summary: &mut Summary) -> Vec<String> {
         x
     }
     let mut used = vec![false; reaching.statement.len()];
-    let mut uses: Vec<(usize, Range<usize>, usize)> = Vec::new();
+    let mut uses_by_var: Vec<Vec<(usize, Range<usize>, usize)>> = vec![Vec::new(); model.variables.len()];
     let mut unreachable_use = HashSet::new();
-    let reachable = reachable_lines(&model, lines.len());
-    reaching.walk(&model, |index, current| {
-        for (range, id) in read_tokens(&lines[index], &model) {
+    let reachable = reachable_lines(model, lines.len());
+    reaching.walk(model, |index, current| {
+        if !model.statements[index].uses.iter().any(|id| declarations.contains_key(id)) {
+            return;
+        }
+        for (range, id) in read_tokens(&lines[index], model) {
             if !declarations.contains_key(&id) {
                 continue;
             }
@@ -793,12 +924,15 @@ fn split_values(lines: Vec<String>, summary: &mut Summary) -> Vec<String> {
                 parent[a] = b;
             }
             used[first] = true;
-            uses.push((index, range, first));
+            uses_by_var[id].push((index, range, first));
         }
     });
-    // Tokens the scan above does not classify (ref/out arguments) or unreachable code keep the
-    // variable whole.
+    // Tokens the scan above does not classify (`in` arguments; `ref`/`out` are already non-Plain)
+    // or unreachable code keep the variable whole.
     for (index, line) in lines.iter().enumerate() {
+        if reachable[index] && !line.contains("in ") {
+            continue;
+        }
         let parts = tokens(line);
         for (position, range) in parts.iter().enumerate() {
             if let Some(&id) = model.ids.get(&line[range.clone()]) {
@@ -809,12 +943,12 @@ fn split_values(lines: Vec<String>, summary: &mut Summary) -> Vec<String> {
             }
         }
     }
-    let mut taken: HashSet<String> =
-        lines.iter().flat_map(|line| tokens(line).into_iter().map(|r| line[r].to_owned())).collect();
+    let mut taken: Option<HashSet<String>> = None;
     let mut edits: Vec<Vec<(Range<usize>, String)>> = vec![Vec::new(); lines.len()];
     let mut new_declarations: BTreeMap<usize, Vec<String>> = BTreeMap::new();
     let mut ids: Vec<_> = declarations.keys().copied().collect();
     ids.sort_unstable();
+    let mut changed = false;
     for id in ids {
         if unreachable_use.contains(&id) {
             continue;
@@ -832,8 +966,8 @@ fn split_values(lines: Vec<String>, summary: &mut Summary) -> Vec<String> {
             }
         }
         // `used` is recorded on one member only; a group is live if any use maps to its root.
-        for (_, _, first) in uses.iter().filter(|(_, _, first)| reaching.by_variable[id].contains(first)) {
-            used_roots.insert(find(&mut parent, *first));
+        for &(_, _, first) in &uses_by_var[id] {
+            used_roots.insert(find(&mut parent, first));
         }
         let mut live: Vec<(usize, Vec<usize>)> = groups
             .into_iter()
@@ -846,6 +980,9 @@ fn split_values(lines: Vec<String>, summary: &mut Summary) -> Vec<String> {
         if live.len() < 2 || live.iter().any(|(first, _)| *first == usize::MAX) {
             continue;
         }
+        let taken = taken.get_or_insert_with(|| {
+            lines.iter().flat_map(|line| tokens(line).into_iter().map(|r| line[r].to_owned())).collect()
+        });
         live.sort();
         let declaration = declarations[&id];
         let mut renamed: HashMap<usize, String> = HashMap::new();
@@ -862,6 +999,7 @@ fn split_values(lines: Vec<String>, summary: &mut Summary) -> Vec<String> {
             new_declarations.entry(declaration).or_default().push(format!("{indent}VmValue {fresh} = default;"));
             renamed.insert(roots[0], fresh);
             summary.split_values += 1;
+            changed = true;
         }
         for &definition in &reaching.by_variable[id] {
             let line = reaching.statement[definition];
@@ -873,13 +1011,14 @@ fn split_values(lines: Vec<String>, summary: &mut Summary) -> Vec<String> {
                 edits[line].push((assign.lhs_range, fresh.clone()));
             }
         }
-        for (line, range, first) in &uses {
-            if reaching.by_variable[id].contains(first) {
-                if let Some(fresh) = renamed.get(&find(&mut parent, *first)) {
-                    edits[*line].push((range.clone(), fresh.clone()));
-                }
+        for (line, range, first) in &uses_by_var[id] {
+            if let Some(fresh) = renamed.get(&find(&mut parent, *first)) {
+                edits[*line].push((range.clone(), fresh.clone()));
             }
         }
+    }
+    if !changed {
+        return (lines, false);
     }
     let mut output = Vec::with_capacity(lines.len());
     for (index, mut line) in lines.into_iter().enumerate() {
@@ -893,7 +1032,7 @@ fn split_values(lines: Vec<String>, summary: &mut Summary) -> Vec<String> {
             output.extend(added);
         }
     }
-    output
+    (output, true)
 }
 
 /// A value computed while evaluating a jump condition for known operands.
@@ -1111,12 +1250,12 @@ fn known_bits(lines: &[String], last: usize, variable: usize, model: &Model, kin
         if let Class::Neutral { def: Some(id), .. } | Class::Observer { def: Some(id) } = &class {
             if *id == variable {
                 let assign = assignment(line)?;
-                return if assign.reference || &assign.lhs != name {
+                return if assign.reference || assign.lhs != name {
                     None
                 } else if let Some(negative) = assign.rhs.strip_prefix('-') {
                     literal_value(negative).map(|value| (-value) as u64)
                 } else {
-                    literal_value(&assign.rhs).map(|value| value as u64)
+                    literal_value(assign.rhs).map(|value| value as u64)
                 };
             }
             // A store through a reference of unknown referent may be a store to this very
@@ -1147,43 +1286,51 @@ enum Threading {
 /// a conditional jump, all depending on one variable. A predecessor that has just stored a
 /// literal into that variable jumps straight to the successor the test selects; everything
 /// it skips is pure and dead outside the block.
-fn thread_jumps(lines: Vec<String>, mode: Threading, summary: &mut Summary) -> Vec<String> {
+fn thread_jumps(lines: Vec<String>, model: &Model, mode: Threading, summary: &mut Summary) -> (Vec<String>, bool) {
     if mode == Threading::None {
-        return lines;
+        return (lines, false);
     }
-    let Some(model) = Model::new(&lines) else { return lines };
-    let kinds = storage(&model);
+    if !lines.iter().any(|l| l.contains(") goto ")) {
+        return (lines, false);
+    }
     let labels: HashMap<&str, usize> =
         lines.iter().enumerate().filter_map(|(i, line)| label(line).map(|name| (name, i))).collect();
-    let jump_target = |line: &str| -> Option<(bool, String)> {
+    if labels.is_empty() {
+        return (lines, false);
+    }
+    let kinds = storage(model);
+    fn jump_target(line: &str) -> Option<(bool, &str)> {
         let text = line.trim();
         if let Some(target) = text.strip_prefix("goto ").and_then(|rest| rest.strip_suffix(';')) {
-            return Some((false, target.to_owned()));
+            return Some((false, target));
         }
         let (_, target) = text.strip_prefix("if (")?.rsplit_once(") goto ")?;
-        Some((true, target.strip_suffix(';')?.to_owned()))
-    };
+        Some((true, target.strip_suffix(';')?))
+    }
     // References by label name; any other mention of a label name keeps that label untouched.
     let mut references: HashMap<String, usize> = HashMap::new();
+    let mut explicit_gotos: HashMap<&str, Vec<usize>> = HashMap::new();
     let mut opaque: HashSet<String> = HashSet::new();
     let mut temporary_mentions: HashMap<&str, Vec<usize>> = HashMap::new();
     for (index, line) in lines.iter().enumerate() {
-        for range in tokens(line) {
-            let word = &line[range.clone()];
-            if temporary_name(word) && !member(line, &range) {
-                temporary_mentions.entry(word).or_default().push(index);
+        let is_label = label(line).is_some();
+        let jt = if is_label { None } else { jump_target(line) };
+        if let Some((conditional, target)) = jt {
+            *references.entry(target.to_owned()).or_default() += 1;
+            if !conditional && index > 0 {
+                explicit_gotos.entry(target).or_default().push(index);
             }
         }
-        if label(line).is_some() {
-            continue;
-        }
-        match jump_target(line) {
-            Some((_, target)) => *references.entry(target).or_default() += 1,
-            None => {
-                for range in tokens(line) {
-                    if labels.contains_key(&line[range.clone()]) {
-                        opaque.insert(line[range].to_owned());
-                    }
+        let need_temp = line.contains("v_");
+        let need_opaque = !is_label && jt.is_none();
+        if need_temp || need_opaque {
+            for range in tokens(line) {
+                let word = &line[range.clone()];
+                if need_temp && temporary_name(word) && !member(line, &range) {
+                    temporary_mentions.entry(word).or_default().push(index);
+                }
+                if need_opaque && labels.contains_key(word) {
+                    opaque.insert(word.to_owned());
                 }
             }
         }
@@ -1210,19 +1357,19 @@ fn thread_jumps(lines: Vec<String>, mode: Threading, summary: &mut Summary) -> V
                 break target.strip_suffix(';').map(|target| (condition, target));
             }
             let Some(assign) = assignment(line) else { break None };
-            if assign.declaration.as_deref() != Some("VmValue") || assign.reference || !temporary_name(&assign.lhs) {
+            if assign.declaration != Some("VmValue") || assign.reference || !temporary_name(assign.lhs) {
                 break None;
             }
-            let Some(mut used) = pure(&assign.rhs, &model) else { break None };
+            let Some(mut used) = pure(assign.rhs, model) else { break None };
             reads.append(&mut used);
-            temporaries.push((assign.lhs, assign.rhs));
+            temporaries.push((assign.lhs.to_owned(), assign.rhs.to_owned()));
             test += 1;
         };
         let Some((condition, taken_target)) = parsed else { continue };
         if !labels.contains_key(taken_target) {
             continue;
         }
-        let Some(mut used) = pure(condition, &model) else { continue };
+        let Some(mut used) = pure(condition, model) else { continue };
         reads.append(&mut used);
         let temporary_ids: Vec<usize> =
             temporaries.iter().filter_map(|(name, _)| model.ids.get(name).copied()).collect();
@@ -1239,16 +1386,17 @@ fn thread_jumps(lines: Vec<String>, mode: Threading, summary: &mut Summary) -> V
         }
         let variable_name = model.variables[variable].name.clone();
         let outcome = |last: usize| -> Option<bool> {
-            let bits = known_bits(&lines, last, variable, &model, &kinds)?;
+            let bits = known_bits(&lines, last, variable, model, &kinds)?;
             evaluate_test(&temporaries, condition, &variable_name, bits)
         };
         let falls = at > 0 && !unconditional_transfer(&lines[at - 1]);
         let fall_outcome = if falls { outcome(at - 1) } else { None };
-        let explicit: Vec<(usize, Option<bool>)> = lines
+        let explicit: Vec<(usize, Option<bool>)> = explicit_gotos
+            .get(name)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
             .iter()
-            .enumerate()
-            .filter(|(index, source)| *index > 0 && source.trim() == format!("goto {name};"))
-            .map(|(index, _)| (index, outcome(index - 1)))
+            .map(|&index| (index, outcome(index - 1)))
             .collect();
         let complete = (!falls || fall_outcome.is_some())
             && explicit.iter().all(|(_, outcome)| outcome.is_some())
@@ -1306,7 +1454,7 @@ fn thread_jumps(lines: Vec<String>, mode: Threading, summary: &mut Summary) -> V
         }
     }
     if replace.is_empty() && insert_before.is_empty() {
-        return lines;
+        return (lines, false);
     }
     let mut output = Vec::with_capacity(lines.len() + insert_before.len());
     for (index, line) in lines.into_iter().enumerate() {
@@ -1318,18 +1466,18 @@ fn thread_jumps(lines: Vec<String>, mode: Threading, summary: &mut Summary) -> V
         }
         output.push(replace.remove(&index).unwrap_or(line));
     }
-    output
+    (output, true)
 }
 
 /// Jump bookkeeping after threading: a label whose block is only `goto M;` is bypassed, a
 /// jump to the statement that follows it disappears, as do unreachable jumps and labels that
 /// nothing references. No statement other than a jump is added, removed or reordered.
-fn simplify_jumps(lines: Vec<String>) -> Vec<String> {
-    if Model::new(&lines).is_none() {
-        return lines;
-    }
+fn simplify_jumps(lines: Vec<String>) -> (Vec<String>, bool) {
     let labels: HashMap<String, usize> =
         lines.iter().enumerate().filter_map(|(i, line)| label(line).map(|name| (name.to_owned(), i))).collect();
+    if labels.is_empty() {
+        return (lines, false);
+    }
     let jump = |line: &str| -> Option<(Option<String>, String)> {
         let text = line.trim();
         if let Some(target) = text.strip_prefix("goto ").and_then(|rest| rest.strip_suffix(';')) {
@@ -1366,6 +1514,7 @@ fn simplify_jumps(lines: Vec<String>) -> Vec<String> {
         (current != name).then_some(current)
     };
     let mut output: Vec<String> = Vec::with_capacity(lines.len());
+    let mut any_change = false;
     for (index, line) in lines.iter().enumerate() {
         let indent = &line[..line.len() - line.trim_start().len()];
         if let Some(name) = label(line) {
@@ -1375,6 +1524,7 @@ fn simplify_jumps(lines: Vec<String>) -> Vec<String> {
                     let previous = &lines[index - 1];
                     let previous_indent = &previous[..previous.len() - previous.trim_start().len()];
                     output.push(format!("{previous_indent}goto {target};"));
+                    any_change = true;
                 }
             }
             output.push(line.clone());
@@ -1382,11 +1532,15 @@ fn simplify_jumps(lines: Vec<String>) -> Vec<String> {
         }
         match jump(line) {
             Some((condition, target)) => {
-                let target = forward(&target).unwrap_or(target);
-                output.push(match condition {
-                    Some(condition) => format!("{indent}if ({condition}) goto {target};"),
-                    None => format!("{indent}goto {target};"),
-                });
+                if let Some(forwarded) = forward(&target) {
+                    any_change = true;
+                    output.push(match condition {
+                        Some(condition) => format!("{indent}if ({condition}) goto {forwarded};"),
+                        None => format!("{indent}goto {forwarded};"),
+                    });
+                } else {
+                    output.push(line.clone());
+                }
             }
             None => output.push(line.clone()),
         }
@@ -1418,41 +1572,121 @@ fn simplify_jumps(lines: Vec<String>) -> Vec<String> {
             next.push(line.clone());
         }
         output = next;
+        any_change |= changed;
         if !changed {
             break;
         }
     }
-    output
+    (output, any_change)
 }
 
 /// `copy_prop` keeps a dead non-atom right-hand side as a discard; a pure one needs no trace.
-fn drop_pure_discards(lines: Vec<String>) -> Vec<String> {
-    let Some(model) = Model::new(&lines) else { return lines };
-    lines
+fn drop_pure_discards(lines: Vec<String>, model: &Model) -> (Vec<String>, bool) {
+    if !lines.iter().any(|line| line.trim_start().starts_with("_ = ")) {
+        return (lines, false);
+    }
+    let before = lines.len();
+    let out: Vec<String> = lines
         .into_iter()
         .filter(|line| {
             !line
                 .trim()
                 .strip_prefix("_ = ")
                 .and_then(|rest| rest.strip_suffix(';'))
-                .is_some_and(|expression| pure(expression, &model).is_some())
+                .is_some_and(|expression| pure(expression, model).is_some())
         })
-        .collect()
+        .collect();
+    let changed = out.len() != before;
+    (out, changed)
 }
 
-fn run(mut lines: Vec<String>, mode: Threading) -> (Vec<String>, Summary) {
+fn run(mut lines: Vec<String>, mode: Threading, mut model: Option<Model>) -> (Vec<String>, Summary) {
     let mut summary = Summary::default();
+    macro_rules! ensure_model {
+        () => {{
+            if model.is_none() {
+                model = Model::new(&lines);
+            }
+            match model.as_ref() {
+                Some(m) => m,
+                None => return (lines, summary),
+            }
+        }};
+    }
     for _ in 0..12 {
-        let before = lines.clone();
-        lines = forward_expressions(lines, &mut summary);
-        lines = thread_jumps(lines, mode, &mut summary);
-        if summary.threaded_jumps != 0 {
-            lines = simplify_jumps(lines);
+        let mut iter_changed = false;
+        let (next, changed) = {
+            let _p = crate::profile::span("jt.forward_expressions");
+            let m = ensure_model!();
+            forward_expressions(lines, m, &mut summary)
+        };
+        lines = next;
+        if changed {
+            model = None;
+            iter_changed = true;
         }
-        lines = remove_dead_stores(lines, &mut summary);
-        lines = drop_pure_discards(copy_prop::simplify(lines));
-        lines = split_values(lines, &mut summary);
-        if lines == before {
+        let (next, changed) = {
+            let _p = crate::profile::span("jt.thread_jumps");
+            let m = ensure_model!();
+            thread_jumps(lines, m, mode, &mut summary)
+        };
+        lines = next;
+        if changed {
+            model = None;
+            iter_changed = true;
+        }
+        if summary.threaded_jumps != 0 {
+            let (next, changed) = {
+                let _p = crate::profile::span("jt.simplify_jumps");
+                let _ = ensure_model!();
+                simplify_jumps(lines)
+            };
+            lines = next;
+            if changed {
+                model = None;
+                iter_changed = true;
+            }
+        }
+        let (next, changed) = {
+            let _p = crate::profile::span("jt.remove_dead_stores");
+            let m = ensure_model!();
+            remove_dead_stores(lines, m, &mut summary)
+        };
+        lines = next;
+        if changed {
+            model = None;
+            iter_changed = true;
+        }
+        let (next, next_model, cp_changed) = {
+            let _p = crate::profile::span("jt.copy_prop");
+            copy_prop::simplify_with_model(lines, model.take())
+        };
+        if cp_changed {
+            iter_changed = true;
+        }
+        lines = next;
+        model = next_model;
+        let (next, changed) = {
+            let _p = crate::profile::span("jt.drop_pure_discards");
+            let m = ensure_model!();
+            drop_pure_discards(lines, m)
+        };
+        lines = next;
+        if changed {
+            model = None;
+            iter_changed = true;
+        }
+        let (next, changed) = {
+            let _p = crate::profile::span("jt.split_values");
+            let m = ensure_model!();
+            split_values(lines, m, &mut summary)
+        };
+        lines = next;
+        if changed {
+            model = None;
+            iter_changed = true;
+        }
+        if !iter_changed {
             break;
         }
     }
@@ -1468,7 +1702,13 @@ pub(super) fn recover(lines: Vec<String>) -> Vec<String> {
 /// (the early structurer, late inlining, late structure and late control); used only to
 /// compare two candidates.
 fn structure_score(lines: &[String], constants: &HashMap<String, u64>) -> (usize, usize) {
+    let _p = crate::profile::span("jt.structure_score");
     let structured = super::expr_simplify::simplify_with_constants(super::const_fold::simplify(lines.to_vec()), constants);
+    if !structured.iter().any(|line| line.contains("goto "))
+        && !structured.iter().any(|line| line.trim_start().starts_with("switch ("))
+    {
+        return (0, 0);
+    }
     let structured = super::late_structure::recover(super::expr_prop::recover(structured));
     let structured = super::late_control::recover_with_summary(structured).0;
     let gotos = structured.iter().map(|line| line.matches("goto ").count()).sum();
@@ -1477,31 +1717,41 @@ fn structure_score(lines: &[String], constants: &HashMap<String, u64>) -> (usize
 }
 
 pub(super) fn recover_with_summary(lines: Vec<String>, constants: &HashMap<String, u64>) -> (Vec<String>, Summary) {
-    if lines.is_empty() || Model::new(&lines).is_none() {
+    if lines.is_empty() {
         return (lines, Summary::default());
     }
+    let Some(initial_model) = Model::new(&lines) else {
+        return (lines, Summary::default());
+    };
     // Validation aid: SC_VALUE_FLOW_THREADING=none|complete|all forces one candidate.
     match std::env::var("SC_VALUE_FLOW_THREADING").as_deref() {
-        Ok("none") => return run(lines, Threading::None),
-        Ok("complete") => return run(lines, Threading::Complete),
-        Ok("all") => return run(lines, Threading::All),
+        Ok("none") => return run(lines, Threading::None, Some(initial_model)),
+        Ok("complete") => return run(lines, Threading::Complete, Some(initial_model)),
+        Ok("all") => return run(lines, Threading::All, Some(initial_model)),
         _ => {}
     }
-    let (plain, plain_summary) = run(lines.clone(), Threading::None);
+    // Run Threading::All first: when it threads zero jumps, Threading::None and
+    // Threading::Complete are mathematically identical (Complete is a strict subset of All),
+    // saving two full fixpoint runs on the vast majority of functions.
+    let (all_lines, all_summary) = run(lines.clone(), Threading::All, Some(initial_model));
+    if all_summary.threaded_jumps == 0 {
+        return (all_lines, all_summary);
+    }
     // Threading is kept only if the structurer then leaves no more jumps and no fewer switches
     // than without it; otherwise the flag-materializing form stays.
-    let mut baseline = None;
-    let mut plain_summary = plain_summary;
-    for mode in [Threading::All, Threading::Complete] {
-        let (candidate, summary) = run(lines.clone(), mode);
-        if summary.threaded_jumps == 0 {
-            continue;
-        }
-        plain_summary.rejected_threading = plain_summary.rejected_threading.max(summary.threaded_jumps);
-        let (plain_gotos, plain_switches) = *baseline.get_or_insert_with(|| structure_score(&plain, constants));
-        let (gotos, switches) = structure_score(&candidate, constants);
+    let (plain, mut plain_summary) = run(lines.clone(), Threading::None, None);
+    plain_summary.rejected_threading = all_summary.threaded_jumps;
+    let (plain_gotos, plain_switches) = structure_score(&plain, constants);
+    let (all_gotos, all_switches) = structure_score(&all_lines, constants);
+    if all_gotos <= plain_gotos && all_switches >= plain_switches {
+        return (all_lines, all_summary);
+    }
+    let (complete_lines, complete_summary) = run(lines, Threading::Complete, None);
+    if complete_summary.threaded_jumps != 0 {
+        plain_summary.rejected_threading = plain_summary.rejected_threading.max(complete_summary.threaded_jumps);
+        let (gotos, switches) = structure_score(&complete_lines, constants);
         if gotos <= plain_gotos && switches >= plain_switches {
-            return (candidate, summary);
+            return (complete_lines, complete_summary);
         }
     }
     (plain, plain_summary)

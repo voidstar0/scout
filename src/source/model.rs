@@ -79,6 +79,8 @@ pub struct Model<'a> {
     by_id: HashMap<TypeId, usize>,
     /// First 32 bits of a type name hash -> the types carrying it.
     by_prefix: HashMap<u32, Vec<TypeId>>,
+    /// Full 64-bit type name hash -> preferred TypeId (local classes first, then `by_prefix` order).
+    by_hash: HashMap<u64, TypeId>,
     /// One entry per listing function, in listing order.
     pub methods: Vec<Method>,
     /// Listing function name -> index.
@@ -136,6 +138,7 @@ impl<'a> Model<'a> {
             inherited_method_rows: HashMap::new(),
             by_id: HashMap::new(),
             by_prefix,
+            by_hash: HashMap::new(),
             methods: Vec::new(),
             by_name: HashMap::new(),
             by_pc: HashMap::new(),
@@ -180,6 +183,22 @@ impl<'a> Model<'a> {
             model.classes[i].label =
                 model.meta(model.classes[i].id).map(|meta| model.label_of(meta)).unwrap_or_default();
         }
+        // Populate O(1) 64-bit hash lookup matching `type_named` precedence:
+        // local `classes` in order first, then `by_prefix` candidates in order.
+        let mut by_hash: HashMap<u64, TypeId> = HashMap::new();
+        for class in &model.classes {
+            if let Some(hash) = model.name_hash(class.id) {
+                by_hash.entry(hash).or_insert(class.id);
+            }
+        }
+        for candidates in model.by_prefix.values() {
+            for &id in candidates {
+                if let Some(hash) = model.name_hash(id) {
+                    by_hash.entry(hash).or_insert(id);
+                }
+            }
+        }
+        model.by_hash = by_hash;
 
         model.index_inherited_members();
 
@@ -329,18 +348,33 @@ impl<'a> Model<'a> {
     /// The type a VM type name (`type_<16 hex>`) or its 8-digit short form refers to.
     pub fn type_named(&self, name: &str) -> Option<TypeId> {
         let digits = name.strip_prefix("type_").unwrap_or(name);
-        let prefix = u32::from_str_radix(digits.get(..8)?, 16).ok()?;
-        let candidates = self.by_prefix.get(&prefix)?;
         if digits.len() == 16 {
             let hash = u64::from_str_radix(digits, 16).ok()?;
-            let local = self.classes.iter().find(|class| self.name_hash(class.id) == Some(hash)).map(|c| c.id);
-            return local.or_else(|| candidates.iter().copied().find(|id| self.name_hash(*id) == Some(hash)));
+            return self.by_hash.get(&hash).copied();
         }
         if digits.len() != 8 {
             return None;
         }
+        let prefix = u32::from_str_radix(digits, 16).ok()?;
+        let candidates = self.by_prefix.get(&prefix)?;
         let first = *candidates.first()?;
         candidates.iter().all(|id| self.name_hash(*id) == self.name_hash(first)).then_some(first)
+    }
+
+    pub fn type_by_hash(&self, hash: u64) -> Option<TypeId> {
+        self.by_hash.get(&hash).copied()
+    }
+
+    pub fn label_by_hash(&self, hash: u64) -> String {
+        match self.by_hash.get(&hash).copied() {
+            Some(id) => self.label(id),
+            None => {
+                if let Some(name) = self.names.get(Key::Type(hash)) {
+                    return name.to_string();
+                }
+                format!("Type_{:08X}", (hash >> 32) as u32)
+            }
+        }
     }
 
     pub fn name_hash(&self, id: TypeId) -> Option<u64> {

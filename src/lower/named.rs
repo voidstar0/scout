@@ -112,6 +112,47 @@ impl Emitter<'_> {
 
     /// Effects are authorized by executable-resolved identity and the complete call contract,
     /// never by a proposed name. Reference-listing metadata alone does not enable this proof.
+    /// Synchronize the cached `Natives.Name -> Use` map when new native wrappers appear.
+    pub(super) fn sync_native_modref(&mut self) {
+        if std::env::var_os("SC_NO_NATIVE_MODREF").is_some() {
+            if !self.helpers.native_modref_cache.is_empty() {
+                self.helpers.native_modref_cache.clear();
+            }
+            self.helpers.native_modref_count = self.helpers.native_wrappers.len();
+            return;
+        }
+        let len = self.helpers.native_wrappers.len();
+        if self.helpers.native_modref_count == len {
+            return;
+        }
+        self.helpers.native_modref_cache.clear();
+        for (&(rva, arguments, _), wrapper) in &self.helpers.native_wrappers {
+            let Some(modref) = self.context.symbols.native_modref.get(&rva) else { continue };
+            if modref.arguments as u64 == arguments
+                && self.context.symbols.native_hashes.get(&rva) == Some(&wrapper.hash)
+            {
+                self.helpers
+                    .native_modref_cache
+                    .insert(format!("Natives.{}", wrapper.name), std::sync::Arc::clone(&modref.uses));
+            }
+        }
+        self.helpers.native_modref_count = len;
+    }
+
+    /// Synchronize the cached `Hashes.X -> u64` map when new hash constants appear.
+    pub(super) fn sync_hash_bits(&mut self) {
+        let len = self.helpers.hash_constants.len();
+        if self.helpers.hash_bits_count == len {
+            return;
+        }
+        self.helpers.hash_bits_cache.clear();
+        for constant in self.helpers.hash_constants.values() {
+            let (sym, bits) = constant.symbol_bits();
+            self.helpers.hash_bits_cache.insert(sym, bits);
+        }
+        self.helpers.hash_bits_count = len;
+    }
+
     /// `Natives.Name` of every emitted wrapper whose native has a verified Mod/Ref summary.
     pub(super) fn native_modref_names(
         &self,
@@ -174,10 +215,17 @@ impl Emitter<'_> {
     }
 
     pub(super) fn register_pair_natives(&mut self) {
-        if self.helpers.vehicle_preset_used {
+        if self.helpers.vehicle_preset_used && !self.helpers.registered_vehicle_preset {
             self.helpers.handle_pairs.register_call_wrapper("ScriptCalls.Inferred_ApplyVehiclePreset", 4, 0, None);
+            self.helpers.registered_vehicle_preset = true;
         }
-        for (&(rva, arguments, returns), wrapper) in &self.helpers.native_wrappers {
+        if self.helpers.registered_pair_keys.len() == self.helpers.native_wrappers.len() {
+            return;
+        }
+        for (&key @ (rva, arguments, returns), wrapper) in &self.helpers.native_wrappers {
+            if !self.helpers.registered_pair_keys.insert(key) {
+                continue;
+            }
             let property = matches!(
                 (rva, wrapper.hash, arguments, returns),
                 (0x03CD_A430, 0x889D_0264_BB24_9D8D, 3, 1) | (0x03CD_A220, 0xAD59_F6F0_1770_B280, 4, 1)
@@ -192,25 +240,35 @@ impl Emitter<'_> {
     }
 
     pub(super) fn format_native_float_literals(&mut self, lines: Vec<String>) -> Vec<String> {
-        let pair_methods: std::collections::HashSet<&str> = self.helpers.handle_pairs.forwarding_methods().collect();
-        let targets: Vec<_> = self
-            .helpers
-            .native_wrappers
-            .iter()
-            .filter_map(|(&(rva, arguments, returns), wrapper)| {
-                let index = super::float_literals::position(
+        const FLOAT_NATIVE_KEYS: [(u64, u64, u64); 2] = [(0x03CD_6E50, 4, 0), (0x04A9_2090, 3, 0)];
+        let mut matched: Vec<((u64, u64, u64), usize)> = Vec::new();
+        for key @ (rva, arguments, returns) in FLOAT_NATIVE_KEYS {
+            if let Some(wrapper) = self.helpers.native_wrappers.get(&key) {
+                if let Some(index) = super::float_literals::position(
                     rva,
                     wrapper.hash,
                     arguments,
                     returns,
                     self.context.symbols.native_hashes.get(&rva).copied(),
-                )?;
-                Some(super::float_literals::Target {
+                ) {
+                    matched.push((key, index));
+                }
+            }
+        }
+        if matched.is_empty() {
+            return lines;
+        }
+        let pair_methods: std::collections::HashSet<&str> = self.helpers.handle_pairs.forwarding_methods().collect();
+        let targets: Vec<_> = matched
+            .into_iter()
+            .map(|(key @ (_, arguments, _), index)| {
+                let wrapper = &self.helpers.native_wrappers[&key];
+                super::float_literals::Target {
                     name: wrapper.name.clone(),
                     arguments: arguments as usize,
                     index,
                     pair_method: pair_methods.contains(wrapper.name.as_str()),
-                })
+                }
             })
             .collect();
         let (lines, used) = super::float_literals::recover(lines, &targets);

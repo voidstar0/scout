@@ -80,6 +80,9 @@ impl Definitions {
     /// Researched names for the exact three-word native control-mask input. Aliases still
     /// delegate each individual read/write to the same access helper; no flags are folded.
     pub(crate) fn label_control_masks(&self, mut lines: Vec<String>) -> Vec<String> {
+        if !self.types.keys().any(|key| key.is_control_flags()) {
+            return lines;
+        }
         let mut receivers = HashSet::new();
         for (at, line) in lines.iter().enumerate() {
             let Some((name, factory)) = line.trim().strip_prefix("var ").and_then(|s| s.split_once(" = ")) else {
@@ -91,6 +94,9 @@ impl Definitions {
             {
                 receivers.insert(name.to_owned());
             }
+        }
+        if receivers.is_empty() {
+            return lines;
         }
         for line in &mut lines {
             let original = line.clone();
@@ -150,6 +156,9 @@ impl Definitions {
         self.fold_value_stores(lines, true)
     }
     fn fold_value_stores(&mut self, lines: Vec<String>, generic: bool) -> Vec<String> {
+        if !lines.iter().any(|line| line.contains("VmValues ")) {
+            return lines;
+        }
         let mut known = HashMap::new();
         for (at, line) in lines.iter().enumerate() {
             let Some((name, factory)) = line.trim().strip_prefix("var ").and_then(|s| s.split_once(" = ")) else {
@@ -164,6 +173,9 @@ impl Definitions {
             if identifier(name) && immutable_view(name, at, &lines) {
                 known.insert(name.to_owned(), (at, key.clone()));
             }
+        }
+        if !generic && known.is_empty() {
+            return lines;
         }
         // The generic helper is a new unqualified name in the function: refuse it if the
         // function already spells that identifier anywhere (a local, a call or an escaped name).
@@ -236,6 +248,9 @@ impl Definitions {
                 key: key.clone(),
             });
             views.insert(name.to_owned(), View { type_name: type_name.into(), local_name: name.into() });
+        }
+        if views.is_empty() {
+            return lines;
         }
         compound_bits(lines, self, &views, &allocations)
     }

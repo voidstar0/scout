@@ -7,8 +7,13 @@ use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::ops::Range;
 
 pub(super) fn tokens(text: &str) -> Vec<Range<usize>> {
-    let bytes = text.as_bytes();
     let mut result = Vec::new();
+    tokens_into(text, &mut result);
+    result
+}
+
+pub(super) fn tokens_into(text: &str, result: &mut Vec<Range<usize>>) {
+    let bytes = text.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i..].starts_with(b"//") {
@@ -44,7 +49,6 @@ pub(super) fn tokens(text: &str) -> Vec<Range<usize>> {
             i += 1;
         }
     }
-    result
 }
 
 /// Every C# compound assignment operator, longest first so a prefix test finds the whole
@@ -57,6 +61,12 @@ pub(super) const COMPOUND_ASSIGNMENTS: [&str; 12] =
 /// compound assignment, `++` or `--`. Plain `=` is left to the caller, which knows whether
 /// it sits in an assignment the pass models.
 pub(super) fn begins_with_update(after: &str) -> bool {
+    let Some(&first) = after.as_bytes().first() else {
+        return false;
+    };
+    if !matches!(first, b'+' | b'-' | b'*' | b'/' | b'%' | b'&' | b'|' | b'^' | b'<' | b'>' | b'?') {
+        return false;
+    }
     after.starts_with("++") || after.starts_with("--") || COMPOUND_ASSIGNMENTS.iter().any(|op| after.starts_with(op))
 }
 

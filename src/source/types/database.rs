@@ -79,12 +79,12 @@ pub(super) fn hash(ty: &str) -> Option<(u64, bool)> {
 
 pub(super) fn type_id(model: &Model, ty: &str) -> Option<TypeId> {
     let (hash, array) = hash(ty)?;
-    (!array).then(|| model.type_named(&format!("{hash:016X}"))).flatten()
+    (!array).then(|| model.type_by_hash(hash)).flatten()
 }
 
 pub(super) fn label(model: &Model, ty: &str) -> String {
     if let Some((hash, array)) = hash(ty) {
-        let name = model.label_named(&format!("type_{hash:016X}"));
+        let name = model.label_by_hash(hash);
         return if array { format!("{name}[]") } else { name };
     }
     ty.to_string()
