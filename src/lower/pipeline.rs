@@ -228,6 +228,7 @@ impl<'a> Emitter<'a> {
                 self.context.dependencies,
                 &self.local_names,
                 &self.helpers.native_modref_cache,
+                &self.helpers.boxed_type_sizes,
             )
             .assuming(self.assumptions),
         )

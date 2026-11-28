@@ -169,6 +169,7 @@ pub fn resolve_native_hashes(symbols: &mut Symbols, executable: &Path, programs:
     // Builtin method slot counts and type descriptors recovered from this executable build.
     if crate::builtins::verified(&pe) {
         crate::builtins::install(symbols);
+        crate::builtins::install_modref(symbols, &pe);
     }
     // Mod/Ref summaries of native pointer arguments, each row re-checked against this executable.
     crate::native_modref::install(symbols, &pe);
@@ -222,7 +223,8 @@ pub fn translate(
         // Whole-function stack recovery can keep overlapping dataflow states.
         // Keep the exact stack operations in exceptionally large source bodies.
         source_stack_limit: (settings.source || settings.collect_source_types).then_some(16_384),
-        assume_bounded_pointers: settings.assume_bounded_pointers,
+        assume_bounded_pointers: settings.assume_bounded_pointers
+            || (settings.source && std::env::var_os("SC_STRICT_SOURCE").is_none()),
     };
     let mut emitter = Emitter::new(program, symbols, dependencies);
     if (settings.source || settings.collect_source_types) && !settings.raw {

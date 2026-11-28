@@ -457,3 +457,107 @@ fn a_frame_alias_declared_after_a_label_is_refused() {
     let source = "VmValue[] locals = new VmValue[4];\nVmValue i = default;\ni = arg0;\nL_1:\nref VmValue local_1 = ref locals[1];\nlocal_1 = unchecked(as_u32(local_1) + 5U);\nstore_i8(Vm.Address(locals, 1), 0x4, i);\ni = unchecked(as_u32(i) - 1U);\nif (as_i32(i) > 0) goto L_1;\nreturn local_1;";
     assert_eq!(refused(source), "cell alias declared after a label or inside a loop");
 }
+
+struct TestOracle {
+    assumptions: stack_sroa::Assumptions,
+    type_sizes: std::collections::HashMap<&'static str, i64>,
+}
+
+impl stack_sroa::Callees for TestOracle {
+    fn script(&self, _: u32, _: u32, _: usize) -> Option<std::sync::Arc<Vec<stack_sroa::Use>>> {
+        None
+    }
+    fn local(&self, _: &str, _: usize) -> Option<std::sync::Arc<Vec<stack_sroa::Use>>> {
+        None
+    }
+    fn native(&self, _: &str, _: usize) -> Option<std::sync::Arc<Vec<stack_sroa::Use>>> {
+        None
+    }
+    fn type_size(&self, name: &str) -> Option<i64> {
+        self.type_sizes.get(name).copied()
+    }
+    fn assumptions(&self) -> stack_sroa::Assumptions {
+        self.assumptions
+    }
+}
+
+#[test]
+fn partial_frame_scalarizes_independent_locals_and_protects_escaped_structs() {
+    let body = concat!(
+        "local_0 = arg0;\n",
+        "store_i32(Vm.Address(locals, 1), 0x0, arg1);\n",
+        "local_2 = 13;\n",
+        "Unknown(Vm.Address(locals, 2));\n",
+        "local_4 = 1;\n",
+        "local_6 = 99;\n",
+        "Unknown(Vm.Address(locals, 4));\n",
+        "store_i32(Vm.Address(locals, 7), 0x0, arg0);\n",
+        "return Sum(Sum(local_0, local_1), Sum(Sum(local_2, local_5), local_7));",
+    );
+    let source = locals(8, &(0..8).collect::<Vec<_>>(), body);
+    // Strict mode (default assumptions) refuses completely.
+    assert_eq!(refused(&source), DIRECT);
+
+    let oracle = TestOracle {
+        assumptions: stack_sroa::Assumptions { temporaries: true, scratch_cells: true, partial_frame: true },
+        type_sizes: std::collections::HashMap::new(),
+    };
+    let mut definitions = Definitions::default();
+    let (lines, outcomes) = recover(
+        source.lines().map(str::to_owned).collect(),
+        &[],
+        Some(&oracle),
+        &mut definitions,
+    );
+    let text = lines.join("\n");
+    assert!(matches!(outcomes.as_slice(), [("locals", Outcome::Recovered { .. })]), "{outcomes:?}\n{text}");
+    // Escaping cell 2 and multi-cell struct 4..=6 (5 has an unwritten read, 6 has a dangling write) stay in locals[].
+    assert!(text.contains("VmValue[] locals = new VmValue[8];"), "{text}");
+    assert!(text.contains("ref VmValue local_2 = ref locals[2];"), "{text}");
+    assert!(text.contains("ref VmValue local_4 = ref locals[4];"), "{text}");
+    assert!(text.contains("ref VmValue local_5 = ref locals[5];"), "{text}");
+    assert!(text.contains("ref VmValue local_6 = ref locals[6];"), "{text}");
+    // Independent cells 0, 1, 3 and addressed-boundary cell 7 become plain scalars.
+    assert!(text.contains("VmValue local_0 = default;"), "{text}");
+    assert!(text.contains("VmValue local_1 = default;"), "{text}");
+    assert!(text.contains("VmValue local_3 = default;"), "{text}");
+    assert!(text.contains("VmValue local_7 = default;"), "{text}");
+    assert!(!text.contains("ref VmValue local_0"), "{text}");
+    assert!(!text.contains("ref VmValue local_1"), "{text}");
+    assert!(!text.contains("ref VmValue local_7"), "{text}");
+    assert!(text.contains("local_1 = (ulong)as_u32(arg1);"), "{text}");
+    assert!(text.contains("local_7 = (ulong)as_u32(arg0);"), "{text}");
+}
+
+#[test]
+fn box_from_address_is_a_bounded_read_when_type_size_is_known() {
+    let body = "local_0 = arg0;\nlocal_1 = arg1;\nVmValue boxed = Vm.Intrinsic(\"box_from_address<Vec2>\", 1, Vm.Address(locals, 0))[0];\nreturn boxed;";
+    let source = locals(2, &[0, 1], body);
+    let oracle = TestOracle {
+        assumptions: stack_sroa::Assumptions::default(),
+        type_sizes: std::collections::HashMap::from([("Vec2", 16)]),
+    };
+    let mut definitions = Definitions::default();
+    let (lines, outcomes) = recover(
+        source.lines().map(str::to_owned).collect(),
+        &[],
+        Some(&oracle),
+        &mut definitions,
+    );
+    let text = lines.join("\n");
+    assert!(matches!(outcomes.as_slice(), [("locals", Outcome::Recovered { .. })]), "{outcomes:?}\n{text}");
+    assert!(!names(&text, "locals"), "{text}");
+    assert!(
+        text.contains("Vm.Intrinsic(\"box_from_address<Vec2>\", 1, Vm.Address(new VmValues(local_0, local_1), 0))[0]"),
+        "{text}"
+    );
+    // An unknown/ambiguous type size is strictly refused.
+    let unknown = source.replace("Vec2", "Ambig");
+    let (_, refused_outcomes) = recover(
+        unknown.lines().map(str::to_owned).collect(),
+        &[],
+        Some(&oracle),
+        &mut Definitions::default(),
+    );
+    assert!(matches!(refused_outcomes.as_slice(), [("locals", Outcome::Refused(_))]), "{refused_outcomes:?}");
+}

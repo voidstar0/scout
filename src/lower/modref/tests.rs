@@ -11,6 +11,7 @@ struct Mock {
     scripts: HashMap<u32, (Vec<String>, String)>,
     locals: HashMap<String, u32>,
     natives: HashMap<String, Vec<Use>>,
+    builtins: HashMap<(u64, u64), Vec<Use>>,
     /// Summaries that replace the computed ones (seeded defects).
     lies: HashMap<u32, Vec<Use>>,
     assumptions: Assumptions,
@@ -32,6 +33,10 @@ impl Mock {
         self.natives.insert(name.to_owned(), uses);
         self
     }
+    fn builtin_use(mut self, ty: u64, method: u64, uses: Vec<Use>) -> Self {
+        self.builtins.insert((ty, method), uses);
+        self
+    }
     fn summary(&self, pc: u32) -> Option<Vec<Use>> {
         if let Some(lie) = self.lies.get(&pc) {
             return Some(lie.clone());
@@ -47,6 +52,7 @@ impl Mock {
             scripts: self.scripts.clone(),
             locals: self.locals.clone(),
             natives: self.natives.clone(),
+            builtins: self.builtins.clone(),
             lies: self.lies.clone(),
             assumptions: Assumptions::default(),
             active: std::cell::RefCell::new(self.active.borrow().clone()),
@@ -66,6 +72,9 @@ impl Callees for Mock {
     }
     fn native(&self, name: &str, arguments: usize) -> Option<Arc<Vec<Use>>> {
         self.natives.get(name).filter(|uses| uses.len() == arguments).cloned().map(Arc::new)
+    }
+    fn builtin(&self, ty: u64, method: u64, arguments: usize) -> Option<Arc<Vec<Use>>> {
+        self.builtins.get(&(ty, method)).filter(|uses| uses.len() == arguments).cloned().map(Arc::new)
     }
     fn assumptions(&self) -> Assumptions {
         self.assumptions
@@ -360,7 +369,8 @@ fn assumptions_are_off_by_default_apply_only_to_the_listing_and_never_to_summari
     let unknown = format!("slot_0 = a;\n{INSERT}Vm.Virtual(\"type_X\", 3, 0, b, slot_1);\nreturn slot_0;");
     let source = caller(&[0, 1, 2], &[], false, &unknown);
     assert!(matches!(stack_outcome(&source, &Mock::default()), Outcome::Refused(_)));
-    let temporaries = Mock { assumptions: Assumptions { temporaries: true, scratch_cells: false }, ..Mock::default() };
+    let temporaries =
+        Mock { assumptions: Assumptions { temporaries: true, scratch_cells: false, partial_frame: false }, ..Mock::default() };
     let (text, stack, _) = rewrite(&source, &temporaries, &mut Definitions::default());
     assert!(stack, "{text}");
     assert!(text.contains("VmValues buffer_0 = new VmValues(slot_0);\nVm.Virtual(\"type_X\", 3, 0, b, Vm.Address(buffer_0, 0));\nslot_0 = buffer_0[0];"), "{text}");
@@ -373,10 +383,12 @@ fn assumptions_are_off_by_default_apply_only_to_the_listing_and_never_to_summari
     let parked = format!("slot_0 = a;\n{INSERT}local_1 = slot_1;\nUnknown(Vm.Address(locals, 0));\nstore_i32(local_1, 0x0, b);\nreturn slot_0;");
     let source = caller(&[0, 1, 2], &[], true, &parked);
     assert!(matches!(stack_outcome(&source, &temporaries), Outcome::Refused(_)));
-    let scratch = Mock { assumptions: Assumptions { temporaries: false, scratch_cells: true }, ..Mock::default() };
+    let scratch =
+        Mock { assumptions: Assumptions { temporaries: false, scratch_cells: true, partial_frame: false }, ..Mock::default() };
     assert!(matches!(stack_outcome(&source, &scratch), Outcome::Recovered { .. }));
     // A callee is summarized without assumptions even when the listing has them.
-    let both = Mock { assumptions: Assumptions { temporaries: true, scratch_cells: true }, ..Mock::default() }
+    let both =
+        Mock { assumptions: Assumptions { temporaries: true, scratch_cells: true, partial_frame: true }, ..Mock::default() }
         .script(0x70, &["arg0"], "VmValue[] locals = new VmValue[2];\nref VmValue local_0 = ref locals[0];\nref VmValue local_1 = ref locals[1];\nlocal_0 = arg0;\nUnknown(Vm.Address(locals, 1));\nreturn 0;");
     assert_eq!(both.summary(0x70), Some(vec![Use::Unbounded]));
 }
@@ -699,5 +711,40 @@ fn export_compiled_modref_cases() {
     eprintln!(
         "{} exported cases: evaluation stack removed in {stack_gone}, frame array removed in {locals_gone}, {kept} left unchanged",
         cases.len()
+    );
+}
+
+#[test]
+fn verified_builtin_modref_scalarizes_guid_constructor_calls() {
+    let mock = Mock::default().builtin_use(21, 1, vec![bounded(0, 16, false, true), NONE, NONE]);
+    let body = "Vm.Builtin(21, 1, 0, Vm.Address(locals, 0), a, b);\nreturn Sum(local_0, local_1);";
+    let source = caller(&[], &[], true, body);
+    let (text, _, locals_gone) = rewrite(&source, &mock, &mut Definitions::default());
+    assert!(locals_gone, "{text}");
+    assert!(
+        text.contains("VmValues buffer_0 = new VmValues(local_0, local_1);\nVm.Builtin(21, 1, 0, Vm.Address(buffer_0, 0), a, b);\nlocal_0 = buffer_0[0];\nlocal_1 = buffer_0[1];"),
+        "{text}"
+    );
+    // Without the verified builtin summary, the call strictly refuses.
+    let (_, _, locals_strict) = rewrite(&source, &Mock::default(), &mut Definitions::default());
+    assert!(!locals_strict);
+}
+
+#[test]
+fn address_field_hook_uses_bounded_image_under_temporaries_assumption() {
+    let body = "local_0 = a;\nlocal_1 = b;\nVm.Intrinsic(\"address_field_hook\", 0, obj, 0x10, 16, Vm.Address(locals, 0), 0x1CE);\nreturn local_0;";
+    let source = caller(&[], &[], true, body);
+    let (_, _, strict_gone) = rewrite(&source, &Mock::default(), &mut Definitions::default());
+    assert!(!strict_gone);
+
+    let assumed = Mock {
+        assumptions: Assumptions { temporaries: true, scratch_cells: false, partial_frame: false },
+        ..Mock::default()
+    };
+    let (text, _, locals_gone) = rewrite(&source, &assumed, &mut Definitions::default());
+    assert!(locals_gone, "{text}");
+    assert!(
+        text.contains("Vm.Intrinsic(\"address_field_hook\", 0, obj, 0x10, 16, Vm.Address(new VmValues(local_0, local_1), 0), 0x1CE);"),
+        "{text}"
     );
 }

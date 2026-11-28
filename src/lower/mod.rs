@@ -120,6 +120,7 @@ struct EmittedHelpers {
     native_wrappers: BTreeMap<(u64, u64, u64), named::NativeWrapper>,
     native_modref_count: usize,
     native_modref_cache: HashMap<String, Arc<Vec<modref::Use>>>,
+    boxed_type_sizes: HashMap<String, Option<i64>>,
     registered_vehicle_preset: bool,
     registered_pair_keys: HashSet<(u64, u64, u64)>,
 }
@@ -243,6 +244,9 @@ impl<'a> Emitter<'a> {
         self.assumptions = stack_sroa::Assumptions {
             temporaries: options.assume_bounded_pointers && half.as_deref() != Some("scratch"),
             scratch_cells: options.assume_bounded_pointers && half.as_deref() != Some("temporaries"),
+            partial_frame: options.assume_bounded_pointers
+                && half.is_none()
+                && std::env::var_os("SC_NO_PARTIAL_FRAME").is_none(),
         };
         self.verified_types.get_mut().clear();
         self.helpers = EmittedHelpers::default();
@@ -369,7 +373,7 @@ impl<'a> Emitter<'a> {
         if options.assume_bounded_pointers && !options.raw {
             writeln!(
                 out,
-                "// ASSUMPTION (--assume-bounded-pointers), not proven from the bytecode: a callee given the address of an\n// evaluation-stack temporary uses only that temporary's cells and does not keep the address, and no escaped\n// frame address is used to reach a frame cell that holds such an address. See docs/modref.md."
+                "// ASSUMPTION (--assume-bounded-pointers), not proven from the bytecode: a callee given the address of an\n// evaluation-stack temporary or local uses only that object's cells and does not keep the address, and no\n// escaped frame address is used to reach unrelated local cells. See docs/modref.md."
             )?;
         }
         writeln!(
@@ -719,6 +723,19 @@ impl<'a> Emitter<'a> {
             }
         }
         Some(info)
+    }
+
+    fn record_boxed_type_size(&mut self, name: &str, size: u64) {
+        let size = (size > 0 && size <= 65536).then(|| size as i64);
+        self.helpers
+            .boxed_type_sizes
+            .entry(name.to_owned())
+            .and_modify(|known| {
+                if *known != size {
+                    *known = None;
+                }
+            })
+            .or_insert(size);
     }
 
     fn type_expression(&self, index: u64) -> Option<String> {

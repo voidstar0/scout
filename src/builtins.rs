@@ -131,6 +131,51 @@ pub fn install(symbols: &mut Symbols) {
     }
 }
 
+/// Install executable-verified Mod/Ref summaries for builtin value-type constructors whose
+/// machine code writes only the 16-byte `this` payload without retaining the pointer.
+pub fn install_modref(symbols: &mut Symbols, pe: &PeImage) {
+    use std::sync::Arc;
+    use crate::lower::modref::Use;
+    use crate::native_modref::NativeModRef;
+
+    // Builtin (21, 1): System.Guid..ctor(this, ulong, ulong) -> mov [rcx], rdx; mov [rcx+8], r8; ret.
+    const GUID_CTOR_2U64_WRAPPER: &[u8] = &[
+        0x48, 0x8b, 0x01, 0x4c, 0x8b, 0x40, 0x10, 0x48, 0x8b, 0x08, 0x48, 0x8b, 0x50, 0x08,
+        0xe9, 0x2d, 0x30, 0x55, 0xfe,
+    ];
+    const GUID_CTOR_2U64_BODY: &[u8] = &[0x48, 0x89, 0x11, 0x4c, 0x89, 0x41, 0x08, 0xc3];
+    if pe.bytes(0x0209_DFB0, GUID_CTOR_2U64_WRAPPER.len()).ok() == Some(GUID_CTOR_2U64_WRAPPER)
+        && pe.bytes(0x005F_0FF0, GUID_CTOR_2U64_BODY.len()).ok() == Some(GUID_CTOR_2U64_BODY)
+    {
+        symbols.builtin_modref.insert(
+            (21, 1),
+            NativeModRef {
+                arguments: 3,
+                uses: Arc::new(vec![
+                    Use::Bounded { lo: 0, hi: 16, reads: false, writes: true },
+                    Use::Unbounded,
+                    Use::Unbounded,
+                ]),
+            },
+        );
+    }
+
+    // Builtin (21, 3): System.Guid..ctor(this, byte[]) -> vmovups xmm0, [rdx+0x28]; vmovups [rcx], xmm0; ret.
+    const GUID_CTOR_BYTES: &[u8] = &[
+        0x48, 0x8b, 0x01, 0x48, 0x8b, 0x08, 0x48, 0x8b, 0x50, 0x08, 0xe9, 0x01, 0x00, 0x00,
+        0x00, 0xcc, 0xc5, 0xf8, 0x10, 0x42, 0x28, 0xc5, 0xf8, 0x11, 0x01, 0xc3,
+    ];
+    if pe.bytes(0x0161_B8F0, GUID_CTOR_BYTES.len()).ok() == Some(GUID_CTOR_BYTES) {
+        symbols.builtin_modref.insert(
+            (21, 3),
+            NativeModRef {
+                arguments: 2,
+                uses: Arc::new(vec![Use::Bounded { lo: 0, hi: 16, reads: false, writes: true }, Use::Unbounded]),
+            },
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

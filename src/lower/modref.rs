@@ -120,7 +120,14 @@ pub(crate) fn summary(
     let effects = emitter.native_output_effects();
     let empty_names = HashMap::new();
     let native_names = emitter.native_modref_names();
-    let oracle = Oracle::new(program, symbols, dependencies, &empty_names, &native_names);
+    let oracle = Oracle::new(
+        program,
+        symbols,
+        dependencies,
+        &empty_names,
+        &native_names,
+        &emitter.helpers.boxed_type_sizes,
+    );
     let uses = stack_sroa::summarize(&lines, &parameters, &effects, Some(&oracle));
     ACTIVE.with(|active| active.borrow_mut().pop());
     if std::env::var("SC_MODREF_DUMP").is_ok_and(|wanted| wanted == format!("{identifier:08X}:{pc:06X}")) {
@@ -143,6 +150,8 @@ pub(super) struct Oracle<'a> {
     local_names: &'a HashMap<String, u32>,
     /// `Natives.Name` -> verified Mod/Ref summary, for the native wrappers the listing has emitted.
     natives: &'a HashMap<String, Arc<Vec<Use>>>,
+    /// `box_from_address<Name>` -> unambiguous payload byte size from the program/imported type table.
+    boxed_type_sizes: &'a HashMap<String, Option<i64>>,
     assumptions: stack_sroa::Assumptions,
 }
 
@@ -153,8 +162,17 @@ impl<'a> Oracle<'a> {
         dependencies: &'a Dependencies,
         local_names: &'a HashMap<String, u32>,
         natives: &'a HashMap<String, Arc<Vec<Use>>>,
+        boxed_type_sizes: &'a HashMap<String, Option<i64>>,
     ) -> Self {
-        Oracle { program, symbols, dependencies, local_names, natives, assumptions: Default::default() }
+        Oracle {
+            program,
+            symbols,
+            dependencies,
+            local_names,
+            natives,
+            boxed_type_sizes,
+            assumptions: Default::default(),
+        }
     }
 
     /// Opt-in assumptions for rewriting the listing itself; summaries never use them.
@@ -176,6 +194,18 @@ impl Callees for Oracle<'_> {
 
     fn native(&self, name: &str, arguments: usize) -> Option<Arc<Vec<Use>>> {
         self.natives.get(name).filter(|uses| uses.len() == arguments).cloned()
+    }
+
+    fn builtin(&self, ty: u64, method: u64, arguments: usize) -> Option<Arc<Vec<Use>>> {
+        self.symbols
+            .builtin_modref
+            .get(&(ty, method))
+            .filter(|entry| entry.arguments == arguments)
+            .map(|entry| Arc::clone(&entry.uses))
+    }
+
+    fn type_size(&self, name: &str) -> Option<i64> {
+        self.boxed_type_sizes.get(name).copied().flatten()
     }
 
     fn assumptions(&self) -> stack_sroa::Assumptions {

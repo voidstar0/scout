@@ -262,6 +262,7 @@ impl Helpers {
             self.lower_records(body);
         }
         whole_struct_copies(body);
+        lower_single_cell_refs(body);
     }
 
     pub(super) fn borrowed_event(&self, body: &mut Vec<Stmt>, function: &Function, index: usize, hints: &mut Hints) {
@@ -993,6 +994,185 @@ fn whole_struct_copies(body: &mut Vec<Stmt>) {
     });
 }
 
+fn is_low_level_address_callee(name: &str) -> bool {
+    name.starts_with("load_")
+        || name.starts_with("store_")
+        || name.starts_with("Intrinsics.")
+        || name.starts_with("Array.")
+        || name.starts_with("PairValues.")
+        || matches!(name, "byte_offset" | "Vm.Intrinsic" | "Vm.Address")
+}
+
+fn single_cell_locals_arg(expr: &Expr) -> Option<u64> {
+    if let Some([base, index]) = args_of(expr, "Vm.Address") {
+        if base.is_name("locals") {
+            return parse_number_expr(index);
+        }
+    }
+    if let Expr::Unary(op, inner) = expr {
+        if op == "ref" {
+            if let Expr::Index(base, indices) = &**inner {
+                if base.is_name("locals") && indices.len() == 1 {
+                    return parse_number_expr(&indices[0]);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn stmt_mentions(stmt: &Stmt, target: &str) -> bool {
+    let mut found = false;
+    let slice = std::slice::from_ref(stmt);
+    walk_exprs(slice, &mut |expr| {
+        if expr.is_name(target) {
+            found = true;
+        }
+    });
+    found
+}
+
+/// In source view, when `Value[] locals = new Value[N];` survives only because individual
+/// standalone locals are passed by address to calls (e.g. `Vm.Address(locals, 29)`),
+/// replace the backing array and `ref` aliases with plain locals passed by `ref local_N`.
+fn lower_single_cell_refs(body: &mut Vec<Stmt>) {
+    let Some(array_decl_idx) = body.iter().position(|stmt| {
+        matches!(
+            stmt,
+            Stmt::Local {
+                ty,
+                name,
+                init: Some(Expr::New { array: true, init: None, .. }),
+                by_ref: false,
+            } if name == "locals" && matches!(ty.as_str(), "VmValue[]" | "Value[]")
+        )
+    }) else {
+        return;
+    };
+    let mut aliases: HashMap<u64, (usize, String, String)> = HashMap::new();
+    let mut alias_lines: HashSet<usize> = HashSet::new();
+    for (idx, stmt) in body.iter().enumerate() {
+        if let Stmt::Local { ty, name: alias, init: Some(Expr::Index(base, indices)), by_ref: true } = stmt {
+            if base.is_name("locals") && indices.len() == 1 {
+                if let Some(slot) = parse_number_expr(&indices[0]) {
+                    if aliases.insert(slot, (idx, ty.clone(), alias.clone())).is_some() {
+                        return;
+                    }
+                    alias_lines.insert(idx);
+                }
+            }
+        }
+    }
+    if aliases.is_empty() {
+        return;
+    }
+    let mut total_mentions = 0usize;
+    let mut safe_mentions = 0usize;
+    let mut addressed_slots: HashSet<u64> = HashSet::new();
+    for (idx, stmt) in body.iter().enumerate() {
+        if idx == array_decl_idx || alias_lines.contains(&idx) {
+            continue;
+        }
+        walk_exprs(std::slice::from_ref(stmt), &mut |expr| {
+            if expr.is_name("locals") {
+                total_mentions += 1;
+            }
+            if let Expr::Call(callee, args) = expr {
+                let callee_name = callee.dotted().unwrap_or_default();
+                if !is_low_level_address_callee(&callee_name) {
+                    for arg in args {
+                        if let Some(slot) = single_cell_locals_arg(arg) {
+                            if aliases.contains_key(&slot) {
+                                safe_mentions += 1;
+                                addressed_slots.insert(slot);
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
+    if total_mentions == 0 || total_mentions != safe_mentions {
+        return;
+    }
+    // Keep array form if an addressed slot has an adjacent kept alias without its own address
+    // (indicating a multi-cell struct whose trailing slot lives at slot + 1).
+    for &slot in &addressed_slots {
+        if aliases.contains_key(&(slot + 1)) && !addressed_slots.contains(&(slot + 1)) {
+            return;
+        }
+    }
+    // Rewrite safe call arguments to `ref <alias>`.
+    walk_exprs_mut(body, &mut |expr| {
+        if let Expr::Call(callee, args) = expr {
+            let callee_name = callee.dotted().unwrap_or_default();
+            if !is_low_level_address_callee(&callee_name) {
+                for arg in args.iter_mut() {
+                    if let Some(slot) = single_cell_locals_arg(arg) {
+                        if let Some((_, _, alias_name)) = aliases.get(&slot) {
+                            *arg = Expr::Unary("ref".into(), Box::new(name(alias_name)));
+                        }
+                    }
+                }
+            }
+        }
+    });
+    // Convert `ref Value local_N = ref locals[N];` into `Value local_N = default;`
+    // and remember converted names so we can sink declarations to their first top-level init.
+    let mut converted: Vec<(String, String)> = Vec::new();
+    for (&slot, (idx, ty, alias_name)) in &aliases {
+        let _ = slot;
+        body[*idx] = Stmt::Local {
+            ty: ty.clone(),
+            name: alias_name.clone(),
+            init: Some(name("default")),
+            by_ref: false,
+        };
+        converted.push((alias_name.clone(), ty.clone()));
+    }
+    body.remove(array_decl_idx);
+    // Sink `Value local_N = default;` into its first top-level assignment `local_N = rhs;`
+    // when nothing mentions `local_N` before that assignment.
+    for (alias_name, ty) in converted {
+        let Some(decl_pos) = body.iter().position(|stmt| {
+            matches!(stmt, Stmt::Local { name: n, init: Some(init), by_ref: false, .. } if n == &alias_name && init.is_name("default"))
+        }) else {
+            continue;
+        };
+        let mut sink_at = None;
+        for (i, stmt) in body.iter().enumerate().skip(decl_pos + 1) {
+            if let Stmt::Expr(Expr::Assign(op, target, rhs)) = stmt {
+                if op == "=" && target.is_name(&alias_name) {
+                    let mut rhs_uses = false;
+                    rhs.walk(&mut |e| {
+                        if e.is_name(&alias_name) {
+                            rhs_uses = true;
+                        }
+                    });
+                    if !rhs_uses {
+                        sink_at = Some(i);
+                    }
+                    break;
+                }
+            }
+            if stmt_mentions(stmt, &alias_name) {
+                break;
+            }
+        }
+        if let Some(assign_pos) = sink_at {
+            if let Stmt::Expr(Expr::Assign(_, _, rhs)) = &body[assign_pos] {
+                body[assign_pos] = Stmt::Local {
+                    ty,
+                    name: alias_name,
+                    init: Some((**rhs).clone()),
+                    by_ref: false,
+                };
+                body.remove(decl_pos);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1054,5 +1234,45 @@ mod tests {
         let output = printed(&body);
         assert!(output.contains("dst = src;"), "{output}");
         assert!(output.contains("Intrinsics.copy_bytes(Vm.Address(dst, 0), Vm.Address(src, 0), 8);"), "{output}");
+    }
+
+    #[test]
+    fn single_cell_refs_collapse_standalone_locals_to_ref_arguments() {
+        let mut stmts = body(
+            "Value[] locals = new Value[4];\n\
+             ref Value local_2 = ref locals[2];\n\
+             local_2 = 13;\n\
+             Send(Vm.Address(locals, 2));\n\
+             return local_2;",
+        );
+        lower_single_cell_refs(&mut stmts);
+        assert_eq!(
+            printed(&stmts),
+            "Value local_2 = 13;\nSend(ref local_2);\nreturn local_2;"
+        );
+    }
+
+    #[test]
+    fn single_cell_refs_preserve_multi_cell_structs_and_low_level_uses() {
+        // Adjacent un-addressed alias (local_3) beside addressed local_2 looks like a multi-cell struct.
+        let struct_case = "Value[] locals = new Value[4];\n\
+             ref Value local_2 = ref locals[2];\n\
+             ref Value local_3 = ref locals[3];\n\
+             local_2 = 1;\n\
+             Send(Vm.Address(locals, 2));\n\
+             return local_3;";
+        let mut stmts = body(struct_case);
+        lower_single_cell_refs(&mut stmts);
+        assert!(printed(&stmts).contains("Value[] locals = new Value[4];"), "{}", printed(&stmts));
+
+        // Low-level memory ops or pointer escapes keep the array.
+        for kept in [
+            "Value[] locals = new Value[2];\nref Value local_0 = ref locals[0];\nValue p = Vm.Address(locals, 0);\nSend(p);",
+            "Value[] locals = new Value[2];\nref Value local_0 = ref locals[0];\nValue x = load_i32(Vm.Address(locals, 0), 0);\nreturn x;",
+        ] {
+            let mut stmts = body(kept);
+            lower_single_cell_refs(&mut stmts);
+            assert!(printed(&stmts).contains("Value[] locals = new Value[2];"), "{}", printed(&stmts));
+        }
     }
 }

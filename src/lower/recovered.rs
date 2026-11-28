@@ -155,9 +155,12 @@ impl Emitter<'_> {
                     Some(info) if info.flags & RUNTIME_SPECIALIZED_FLAG != 0 => {
                         self.unresolved(Some(&format!("runtime-specialized box from address {}", info.name)))
                     }
-                    Some(info) => self.replace_at_depth(ins, ins.u(4, 1), |slot| {
-                        format!("Vm.Intrinsic(\"box_from_address<{}>\", 1, {slot})[0]", info.name)
-                    }),
+                    Some(info) => {
+                        self.record_boxed_type_size(&info.name, info.size);
+                        self.replace_at_depth(ins, ins.u(4, 1), |slot| {
+                            format!("Vm.Intrinsic(\"box_from_address<{}>\", 1, {slot})[0]", info.name)
+                        });
+                    }
                 }
             }
             // Same as BOX_FROM_ADDR for a builtin value type: u8 type, then u8 depth.
@@ -165,9 +168,12 @@ impl Emitter<'_> {
                 let index = BUILTIN_TYPE_BASE | ins.u(0, 1);
                 match self.type_info(index) {
                     None => self.unresolved(Some(&format!("box from address builtin type_{index:08X}"))),
-                    Some(info) => self.replace_at_depth(ins, ins.u(1, 1), |slot| {
-                        format!("Vm.Intrinsic(\"box_from_address<{}>\", 1, {slot})[0]", info.name)
-                    }),
+                    Some(info) => {
+                        self.record_boxed_type_size(&info.name, info.size);
+                        self.replace_at_depth(ins, ins.u(1, 1), |slot| {
+                            format!("Vm.Intrinsic(\"box_from_address<{}>\", 1, {slot})[0]", info.name)
+                        });
+                    }
                 }
             }
             // Unbox a builtin value type by its static payload size. The handler has cases only

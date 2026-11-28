@@ -108,6 +108,9 @@ pub struct Symbols {
     /// Native wrapper RVA -> Mod/Ref summary of its pointer arguments, verified against the supplied
     /// executable (`native_modref`). Empty without the executable.
     pub native_modref: HashMap<u64, crate::native_modref::NativeModRef>,
+    /// (builtin type, method) -> Mod/Ref summary of its pointer arguments, verified against the
+    /// supplied executable (`builtins::install_modref`). Empty without the executable.
+    pub builtin_modref: HashMap<(u64, u64), crate::native_modref::NativeModRef>,
 }
 
 impl Default for Symbols {
@@ -132,6 +135,7 @@ impl Default for Symbols {
             proven_virtuals: crate::virtual_signatures::Table::embedded(),
             modref: crate::lower::modref::Cache::default(),
             native_modref: HashMap::new(),
+            builtin_modref: HashMap::new(),
         }
     }
 }

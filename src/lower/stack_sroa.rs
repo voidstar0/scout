@@ -110,13 +110,21 @@ pub(super) trait Callees {
     fn local(&self, name: &str, arguments: usize) -> Option<std::sync::Arc<Vec<Use>>>;
     /// `Natives.Name(…)`: a native whose machine code was analysed (`native_modref`).
     fn native(&self, name: &str, arguments: usize) -> Option<std::sync::Arc<Vec<Use>>>;
+    /// `Vm.Builtin(ty, method, …)`: a builtin whose machine code was verified (`builtins::install_modref`).
+    fn builtin(&self, _ty: u64, _method: u64, _arguments: usize) -> Option<std::sync::Arc<Vec<Use>>> {
+        None
+    }
+    /// Unambiguous payload byte size of a type named in `box_from_address<T>`.
+    fn type_size(&self, _name: &str) -> Option<i64> {
+        None
+    }
     /// Opt-in assumptions about the source language (`--assume-bounded-pointers`); never a proof.
     fn assumptions(&self) -> Assumptions {
         Assumptions::default()
     }
 }
 
-/// What the listing's reader has agreed to assume (docs/modref.md). Both default to off.
+/// What the listing's reader has agreed to assume (docs/modref.md). All default to off.
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 pub struct Assumptions {
     /// A callee given the address of an `INSERT` temporary of n cells reads and writes only
@@ -125,6 +133,9 @@ pub struct Assumptions {
     /// A frame cell that holds an evaluation-stack address is a compiler temporary that no
     /// escaped frame address is used to reach.
     pub scratch_cells: bool,
+    /// Scalarization of non-escaping frame cells (`locals`/`parameters`) while keeping only
+    /// cells whose address reaches an un-summarized consumer in the backing array.
+    pub partial_frame: bool,
 }
 
 /// Why a function was left alone, or what was rewritten. Used for the cause table and tests.
@@ -347,7 +358,8 @@ enum Callee<'t> {
     Script(u32, u32),
     Local(&'t str),
     Native(&'t str),
-    /// A virtual or builtin call: never summarized.
+    Builtin(u64, u64),
+    /// A virtual or unmodeled builtin call: never summarized.
     Opaque,
 }
 
@@ -418,7 +430,18 @@ impl<'t> CallSite<'t> {
                 callee,
             });
         }
-        if matches!(name, "Vm.Virtual" | "Vm.Builtin") && all.len() >= 3 && integer(all[2]).is_some() {
+        if name == "Vm.Builtin" && all.len() >= 3 && integer(all[2]).is_some() {
+            let (fixed, args) = (all[..3].to_vec(), all[3..].to_vec());
+            let callee = match (
+                integer(all[0]).and_then(|v| u64::try_from(v).ok()),
+                integer(all[1]).and_then(|v| u64::try_from(v).ok()),
+            ) {
+                (Some(ty), Some(method)) => Callee::Builtin(ty, method),
+                _ => Callee::Opaque,
+            };
+            return Some(Self { prefix, target, name, fixed, args, suffix, callee });
+        }
+        if name == "Vm.Virtual" && all.len() >= 3 && integer(all[2]).is_some() {
             let (fixed, args) = (all[..3].to_vec(), all[3..].to_vec());
             return Some(Self { prefix, target, name, fixed, args, suffix, callee: Callee::Opaque });
         }
@@ -964,28 +987,56 @@ impl<'a> Model<'a> {
     }
 
     /// `Vm.Intrinsic("bytes_equal", 1, a, b, n)` reads `n` bytes at each address and nothing
-    /// else: an operand that is a stack address becomes the by-value image of those bytes.
+    /// else; `Vm.Intrinsic("box_from_address<T>", 1, a)` reads `sizeof(T)` bytes at `a` and
+    /// copies them into a boxed heap object. An operand that is a stack address becomes the
+    /// by-value image of those bytes.
     fn rewrite_compares<'b>(&self, text: &'b str, state: &State) -> Result<std::borrow::Cow<'b, str>, &'static str> {
         const CALL: &str = "Vm.Intrinsic(\"bytes_equal\", 1, ";
-        if !text.contains(CALL) {
+        const BOX: &str = "Vm.Intrinsic(\"box_from_address<";
+        let has_call = text.contains(CALL);
+        let has_box = self.callees.is_some() && text.contains(BOX);
+        if !has_call && !has_box {
             return Ok(std::borrow::Cow::Borrowed(text));
         }
         let mut text = text.to_owned();
-        let mut from = 0;
-        while let Some(found) = text[from..].find(CALL) {
-            let open = from + found + "Vm.Intrinsic".len();
-            from = open;
-            let Some((_, args)) = arguments(&text, open) else { continue };
-            if args.len() != 5 {
-                continue;
+        if has_call {
+            let mut from = 0;
+            while let Some(found) = text[from..].find(CALL) {
+                let open = from + found + "Vm.Intrinsic".len();
+                from = open;
+                let Some((_, args)) = arguments(&text, open) else { continue };
+                if args.len() != 5 {
+                    continue;
+                }
+                let size = integer(&text[args[4].clone()]);
+                // Right to left, so the earlier argument range stays valid.
+                for index in [3, 2] {
+                    let operand = &text[args[index].clone()];
+                    let Some(position) = self.resolve(operand, state).filter(|p| stack_position(*p)) else { continue };
+                    let image = self.image(position, size.ok_or("dynamic size through a stack address")?, state)?;
+                    text.replace_range(args[index].clone(), &image);
+                }
             }
-            let size = integer(&text[args[4].clone()]);
-            // Right to left, so the earlier argument range stays valid.
-            for index in [3, 2] {
-                let operand = &text[args[index].clone()];
+        }
+        if let (true, Some(callees)) = (has_box, self.callees) {
+            let mut from = 0;
+            while let Some(found) = text[from..].find(BOX) {
+                let open = from + found + "Vm.Intrinsic".len();
+                from = open;
+                let Some((_, args)) = arguments(&text, open) else { continue };
+                if args.len() != 3 || &text[args[1].clone()] != "1" {
+                    continue;
+                }
+                let Some(type_name) =
+                    text[args[0].clone()].strip_prefix("\"box_from_address<").and_then(|s| s.strip_suffix(">\""))
+                else {
+                    continue;
+                };
+                let Some(size) = callees.type_size(type_name) else { continue };
+                let operand = &text[args[2].clone()];
                 let Some(position) = self.resolve(operand, state).filter(|p| stack_position(*p)) else { continue };
-                let image = self.image(position, size.ok_or("dynamic size through a stack address")?, state)?;
-                text.replace_range(args[index].clone(), &image);
+                let image = self.image(position, size, state)?;
+                text.replace_range(args[2].clone(), &image);
             }
         }
         Ok(std::borrow::Cow::Owned(text))
@@ -995,9 +1046,11 @@ impl<'a> Model<'a> {
     /// its Mod/Ref range: such a load is a bounded consumer, not an escape of that address.
     fn mask_frame_loads<'b>(&self, text: &'b str, state: &mut State) -> Result<std::borrow::Cow<'b, str>, &'static str> {
         const COMPARE: &str = "Vm.Intrinsic(\"bytes_equal\", 1, ";
+        const BOX: &str = "Vm.Intrinsic(\"box_from_address<";
         let has_load = text.contains("load_");
         let has_compare = text.contains(COMPARE);
-        if !has_load && !has_compare {
+        let has_box = self.callees.is_some() && text.contains(BOX);
+        if !has_load && !has_compare && !has_box {
             return Ok(std::borrow::Cow::Borrowed(text));
         }
         let mut text = text.to_owned();
@@ -1046,6 +1099,31 @@ impl<'a> Model<'a> {
                     let blank = " ".repeat(args[index].len());
                     text.replace_range(args[index].clone(), &blank);
                 }
+            }
+        }
+        if let (true, Some(callees)) = (has_box, self.callees) {
+            let mut from = 0;
+            while let Some(found) = text[from..].find(BOX) {
+                let open = from + found + "Vm.Intrinsic".len();
+                from = open;
+                let Some((_, args)) = arguments(&text, open) else { continue };
+                if args.len() != 3 || &text[args[1].clone()] != "1" {
+                    continue;
+                }
+                let Some(type_name) =
+                    text[args[0].clone()].strip_prefix("\"box_from_address<").and_then(|s| s.strip_suffix(">\""))
+                else {
+                    continue;
+                };
+                let Some(size) = callees.type_size(type_name) else { continue };
+                let Some(position) =
+                    self.resolve(&text[args[2].clone()], state).filter(|position| !stack_position(*position))
+                else {
+                    continue;
+                };
+                self.frame_access(position, size, false, state)?;
+                let blank = " ".repeat(args[2].len());
+                text.replace_range(args[2].clone(), &blank);
             }
         }
         Ok(std::borrow::Cow::Owned(text))
@@ -1320,6 +1398,7 @@ impl<'a> Model<'a> {
                 Callee::Script(program, pc) => callees.script(program, pc, site.args.len()),
                 Callee::Local(name) => callees.local(name, site.args.len()),
                 Callee::Native(name) => callees.native(name, site.args.len()),
+                Callee::Builtin(ty, method) => callees.builtin(ty, method, site.args.len()),
                 Callee::Opaque => None,
             }
             .filter(|uses| uses.len() == site.args.len());
@@ -1671,7 +1750,10 @@ impl<'a> Model<'a> {
                 Some(source) => state[source],
                 None => {
                     if let (Some(idx), std::borrow::Cow::Borrowed(raw)) = (line_index, &value) {
-                        if !raw.contains("load_") && !raw.contains("Vm.Intrinsic(\"bytes_equal\", 1, ") {
+                        if !raw.contains("load_")
+                            && !raw.contains("Vm.Intrinsic(\"bytes_equal\", 1, ")
+                            && !raw.contains("Vm.Intrinsic(\"box_from_address<")
+                        {
                             let fc = self.rhs_check_cache[idx].get_or_init(|| self.analyze_fast_check(raw));
                             self.apply_fast_check(fc, state)?;
                         } else {
@@ -1763,6 +1845,10 @@ impl<'a> Model<'a> {
             Some(Val::Plain(_, constant)) => constant,
             _ => None,
         });
+        // Writing literal zero into bytes already known to be zero on all paths is a no-op.
+        if input == Some(0) && (zero & target == target) {
+            return Ok(());
+        }
         // Literal input into a cell of known content: the constructed bits are a literal too.
         // A frame cell with several fields keeps one store per field: merging two keys into a
         // 64-bit literal would hide both. Only the first store at offset 0 is a plain value.
@@ -1976,6 +2062,34 @@ impl<'a> Model<'a> {
                     return Ok(true);
                 }
             }
+        } else if args.len() == 7
+            && args[0] == "\"address_field_hook\""
+            && args[1] == "0"
+            && self.parameters.is_empty()
+            && self.callees.is_some_and(|c| c.assumptions().temporaries)
+        {
+            let Some(position) = self.resolve(args[5], state).filter(|p| stack_position(*p)) else {
+                return Ok(false);
+            };
+            if self.resolve(args[2], state).is_some_and(stack_position) {
+                return Ok(false);
+            }
+            let target = self.rewrite_loads(args[2], state, emit)?;
+            self.check(&target, state)?;
+            let value_addr = if args[6] == "0x1D0" {
+                "Vm.Address(zero_slots(1), 0)".to_owned()
+            } else {
+                let Some(size) = integer(args[4]).filter(|s| (1..=65536).contains(s)) else {
+                    return Ok(false);
+                };
+                self.image(position, size, state)?
+            };
+            if let Some(emit) = emit {
+                emit.lines.push(format!(
+                    "{indent}Vm.Intrinsic(\"address_field_hook\", 0, {target}, {}, {}, {value_addr}, {});",
+                    args[3], args[4], args[6]
+                ));
+            }
         } else {
             return Ok(false);
         }
@@ -2101,7 +2215,10 @@ impl<'a> Model<'a> {
         }
         let rewritten = self.rewrite_loads(line, state, emit)?;
         if let std::borrow::Cow::Borrowed(raw) = &rewritten {
-            if !raw.contains("load_") && !raw.contains("Vm.Intrinsic(\"bytes_equal\", 1, ") {
+            if !raw.contains("load_")
+                && !raw.contains("Vm.Intrinsic(\"bytes_equal\", 1, ")
+                && !raw.contains("Vm.Intrinsic(\"box_from_address<")
+            {
                 let fc = self.line_check_cache[index].get_or_init(|| self.analyze_fast_check(raw));
                 self.apply_fast_check(fc, state)?;
             } else {
@@ -2425,6 +2542,598 @@ impl<'a> Model<'a> {
         };
         Ok((emit.lines, outcome))
     }
+
+    /// Discover which cells of the prepared frame array (`stack`) must stay array-backed so
+    /// the remaining cells can be promoted to plain locals by `recover_prepared`.
+    fn discover_kept(&self) -> Result<HashSet<i64>, &'static str> {
+        let Some(&max_cell_i64) = self.aliases.keys().max() else {
+            return Err("no frame aliases");
+        };
+        if max_cell_i64 < 0 || max_cell_i64 > 16383 {
+            return Err("frame array too large for partial scalarization");
+        }
+        let max_cell = max_cell_i64 as usize;
+        let count = self.lines.len();
+        if count == 0 || count.saturating_mul(self.ids.len() + 1) > MAX_STATE_CELLS {
+            return Err("function too large for partial frame analysis");
+        }
+
+        // Union-find linking cells accessed together by any bounded multi-cell operation.
+        let mut parent: Vec<usize> = (0..=max_cell).collect();
+        fn uf_find(parent: &mut [usize], mut x: usize) -> usize {
+            while parent[x] != x {
+                parent[x] = parent[parent[x]];
+                x = parent[x];
+            }
+            x
+        }
+        let uf_union_range = |parent: &mut [usize], lo: i64, hi: i64| {
+            let lo = lo.max(0) as usize;
+            let hi = (hi.min(max_cell_i64)).max(0) as usize;
+            if lo < hi && lo <= max_cell {
+                let root = uf_find(parent, lo);
+                for c in (lo + 1)..=hi {
+                    let rc = uf_find(parent, c);
+                    parent[rc] = root;
+                }
+            }
+        };
+
+        // Collect every literal `Vm.Address(stack, c)` start cell; reject dynamic stack indices.
+        let mut addressed_starts: HashSet<i64> = HashSet::new();
+        for line in self.lines {
+            let mut from = 0;
+            while let Some(found) = line[from..].find("Vm.Address(") {
+                let open = from + found + "Vm.Address".len();
+                from = open;
+                let Some((_, args)) = arguments(line, open) else { continue };
+                if args.len() == 2 && &line[args[0].clone()] == "stack" {
+                    let Some(c) = integer(&line[args[1].clone()]) else {
+                        return Err("dynamic frame address");
+                    };
+                    addressed_starts.insert(c);
+                }
+            }
+        }
+
+        let successors = self.successors()?;
+        let mut in_degree = vec![0u32; count];
+        for succs in &successors {
+            for &next in succs {
+                in_degree[next] += 1;
+            }
+        }
+        let mut block_of = vec![0usize; count];
+        let mut blocks: Vec<Range<usize>> = Vec::new();
+        let mut start = 0;
+        for i in 1..count {
+            let is_leader = in_degree[i] != 1 || successors[i - 1].as_slice() != [i];
+            if is_leader {
+                let bid = blocks.len();
+                blocks.push(start..i);
+                for slot in &mut block_of[start..i] {
+                    *slot = bid;
+                }
+                start = i;
+            }
+        }
+        let last_bid = blocks.len();
+        blocks.push(start..count);
+        for slot in &mut block_of[start..count] {
+            *slot = last_bid;
+        }
+        let nblocks = blocks.len();
+        let block_succs: Vec<Vec<usize>> = blocks
+            .iter()
+            .map(|range| successors[range.end - 1].iter().map(|&next| block_of[next]).collect())
+            .collect();
+
+        let mut entry = vec![Val::unknown(); self.ids.len() + 1];
+        for id in self.cells.keys() {
+            entry[*id] = Val::constant(0);
+        }
+        let mut block_in: Vec<Option<State>> = vec![None; nblocks];
+        block_in[0] = Some(entry);
+        let mut dirty = vec![false; nblocks];
+        dirty[0] = true;
+
+        // Flow-insensitive stack-cell origins per variable id (sound superset for Val::Conflict).
+        let mut var_origins: Vec<HashSet<i64>> = vec![HashSet::new(); self.ids.len() + 1];
+        let mut escaped: HashSet<i64> = HashSet::new();
+        let mut rounds = 0;
+
+        loop {
+            let mut changed = false;
+            for b in 0..nblocks {
+                if !dirty[b] {
+                    continue;
+                }
+                dirty[b] = false;
+                let Some(mut state) = block_in[b].clone() else { continue };
+                for index in blocks[b].clone() {
+                    let line = &self.lines[index];
+                    let text = line.trim();
+                    // Union cells covered together by bounded operations before stepping.
+                    self.record_cell_unions(text, &state, &mut parent, &uf_union_range);
+                    let before = state.clone();
+                    match self.checked_step(index, &mut state, &mut None) {
+                        Ok(()) => {
+                            for (id, &val) in state.iter().enumerate() {
+                                if let Val::Ptr(pos) = val {
+                                    if stack_position(pos) {
+                                        var_origins[id].insert(pos / 8);
+                                    }
+                                }
+                            }
+                            if let Some((_, target, value)) = assignment(text) {
+                                if let Some(tid) = self.id(target) {
+                                    if state[tid] == Val::Conflict {
+                                        for span in tokens(value) {
+                                            if !member(value, &span) {
+                                                if let Some(sid) = self.id(&value[span]) {
+                                                    if sid != tid {
+                                                        let src: Vec<i64> =
+                                                            var_origins[sid].iter().copied().collect();
+                                                        var_origins[tid].extend(src);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Err(reason) => {
+                            // Record every stack cell whose address participated in the refused line.
+                            let mut any_found = false;
+                            let mut from = 0;
+                            while let Some(found) = line[from..].find("Vm.Address(") {
+                                let open = from + found + "Vm.Address".len();
+                                from = open;
+                                if let Some((_, args)) = arguments(line, open) {
+                                    if args.len() == 2 && &line[args[0].clone()] == "stack" {
+                                        if let Some(c) = integer(&line[args[1].clone()]) {
+                                            escaped.insert(c);
+                                            any_found = true;
+                                        }
+                                    }
+                                }
+                            }
+                            for span in tokens(line) {
+                                if member(line, &span) {
+                                    continue;
+                                }
+                                let tok = &line[span.clone()];
+                                if tok == "stack" {
+                                    let is_addr = line[..span.start].trim_end().ends_with("Vm.Address(");
+                                    if !is_addr {
+                                        return Err(reason);
+                                    }
+                                    continue;
+                                }
+                                if let Some(id) = self.id(tok) {
+                                    match before[id] {
+                                        Val::Ptr(pos) if stack_position(pos) => {
+                                            escaped.insert(pos / 8);
+                                            any_found = true;
+                                        }
+                                        Val::Conflict => {
+                                            if !var_origins[id].is_empty() {
+                                                escaped.extend(var_origins[id].iter().copied());
+                                                any_found = true;
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                    if let Some(&cell) = self.cells.get(&id) {
+                                        if matches!(
+                                            reason,
+                                            "stack cell passed by reference or mutated in place"
+                                                | "partial overwrite of a stack address"
+                                                | "reference store over a stack address"
+                                                | "address: stack address copied to memory"
+                                                | "address: stack address in a buffer passed to a call"
+                                                | "address: stack address stored as a reference"
+                                                | "native output over a stack address"
+                                                | "call result assigned to a cell of its own argument buffer"
+                                                | "native result assigned to its own output cell"
+                                        ) {
+                                            escaped.insert(cell);
+                                            any_found = true;
+                                        }
+                                    }
+                                }
+                            }
+                            if !any_found {
+                                return Err(reason);
+                            }
+                            state = before;
+                            if let Some((_, target, _)) = assignment(text) {
+                                if let Some(tid) = self.id(target) {
+                                    state[tid] = Val::unknown();
+                                }
+                            }
+                        }
+                    }
+                }
+                for &next_b in &block_succs[b] {
+                    match &mut block_in[next_b] {
+                        Some(known) => {
+                            let mut next_changed = false;
+                            for (id, (old, new)) in known.iter_mut().zip(&state).enumerate() {
+                                let joined = old.join(*new);
+                                if joined != *old {
+                                    if let Val::Ptr(pos) = *old {
+                                        if stack_position(pos) {
+                                            var_origins[id].insert(pos / 8);
+                                        }
+                                    }
+                                    if let Val::Ptr(pos) = *new {
+                                        if stack_position(pos) {
+                                            var_origins[id].insert(pos / 8);
+                                        }
+                                    }
+                                    *old = joined;
+                                    next_changed = true;
+                                }
+                            }
+                            if next_changed {
+                                dirty[next_b] = true;
+                                changed = true;
+                            }
+                        }
+                        empty => {
+                            *empty = Some(state.clone());
+                            dirty[next_b] = true;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+            rounds += 1;
+            if rounds > MAX_ROUNDS {
+                return Err("partial frame analysis did not converge");
+            }
+        }
+
+        if escaped.is_empty() {
+            return Err("no partial escape cells");
+        }
+
+        // Trailing multi-cell struct protection: detect cells with a dangling direct write
+        // (never directly read afterwards -> likely an input field of a struct starting earlier)
+        // or a direct read without any prior direct write (likely an output field written via pointer).
+        let ncells = max_cell + 1;
+        let words = ncells.div_ceil(64).max(1);
+        let mut line_def: Vec<Option<usize>> = vec![None; count];
+        let mut line_uses: Vec<Vec<usize>> = vec![Vec::new(); count];
+        for (index, line) in self.lines.iter().enumerate() {
+            if index == self.declaration || self.alias_line_cell.contains_key(&index) {
+                continue;
+            }
+            let text = line.trim();
+            let assign = assignment(text);
+            let def_target = assign.and_then(|(_, target, _)| {
+                let id = self.id(target)?;
+                let &cell = self.cells.get(&id)?;
+                Some((target, cell as usize))
+            });
+            if let Some((_, c)) = def_target {
+                line_def[index] = Some(c);
+            }
+            let rhs_text = assign.map_or(text, |(_, _, v)| v);
+            for span in tokens(rhs_text) {
+                if member(rhs_text, &span) {
+                    continue;
+                }
+                if let Some(id) = self.id(&rhs_text[span]) {
+                    if let Some(&cell) = self.cells.get(&id) {
+                        line_uses[index].push(cell as usize);
+                    }
+                }
+            }
+        }
+
+        // 1. Backward liveness of direct alias reads -> dangling_write[c].
+        let mut block_preds: Vec<Vec<usize>> = vec![Vec::new(); nblocks];
+        for (b, succs) in block_succs.iter().enumerate() {
+            for &next_b in succs {
+                block_preds[next_b].push(b);
+            }
+        }
+        let mut b_use = vec![0u64; nblocks * words];
+        let mut b_def = vec![0u64; nblocks * words];
+        for (b, range) in blocks.iter().enumerate() {
+            let off = b * words;
+            for i in range.clone() {
+                for &c in &line_uses[i] {
+                    if b_def[off + c / 64] & (1 << (c % 64)) == 0 {
+                        b_use[off + c / 64] |= 1 << (c % 64);
+                    }
+                }
+                if let Some(c) = line_def[i] {
+                    b_def[off + c / 64] |= 1 << (c % 64);
+                }
+            }
+        }
+        let mut live_in = vec![0u64; nblocks * words];
+        let mut live_out = vec![0u64; nblocks * words];
+        let mut queue: std::collections::VecDeque<usize> = (0..nblocks).rev().collect();
+        let mut queued = vec![true; nblocks];
+        let mut out_buf = vec![0u64; words];
+        let mut in_buf = vec![0u64; words];
+        while let Some(b) = queue.pop_front() {
+            queued[b] = false;
+            out_buf.fill(0);
+            for &next_b in &block_succs[b] {
+                let n_off = next_b * words;
+                for w in 0..words {
+                    out_buf[w] |= live_in[n_off + w];
+                }
+            }
+            let off = b * words;
+            for w in 0..words {
+                in_buf[w] = (out_buf[w] & !b_def[off + w]) | b_use[off + w];
+            }
+            live_out[off..off + words].copy_from_slice(&out_buf);
+            if in_buf.as_slice() != &live_in[off..off + words] {
+                live_in[off..off + words].copy_from_slice(&in_buf);
+                for &pred in &block_preds[b] {
+                    if !queued[pred] {
+                        queued[pred] = true;
+                        queue.push_back(pred);
+                    }
+                }
+            }
+        }
+        let mut dangling_write = vec![false; ncells];
+        let mut live = vec![0u64; words];
+        for (b, range) in blocks.iter().enumerate() {
+            let off = b * words;
+            live.copy_from_slice(&live_out[off..off + words]);
+            for i in range.clone().rev() {
+                if let Some(c) = line_def[i] {
+                    if live[c / 64] & (1 << (c % 64)) == 0 {
+                        dangling_write[c] = true;
+                    }
+                    live[c / 64] &= !(1 << (c % 64));
+                }
+                for &c in &line_uses[i] {
+                    live[c / 64] |= 1 << (c % 64);
+                }
+            }
+        }
+
+        // 2. Forward may-be-unwritten -> unwritten_read[c].
+        let mut uninit_in = vec![0u64; nblocks * words];
+        let mut uninit_out = vec![0u64; nblocks * words];
+        for w in 0..words {
+            uninit_in[w] = u64::MAX;
+        }
+        let mut fqueue: std::collections::VecDeque<usize> = std::collections::VecDeque::from([0]);
+        let mut fqueued = vec![false; nblocks];
+        fqueued[0] = true;
+        let mut cur = vec![0u64; words];
+        while let Some(b) = fqueue.pop_front() {
+            fqueued[b] = false;
+            let off = b * words;
+            for w in 0..words {
+                cur[w] = uninit_in[off + w] & !b_def[off + w];
+            }
+            if cur.as_slice() != &uninit_out[off..off + words] {
+                uninit_out[off..off + words].copy_from_slice(&cur);
+                for &next_b in &block_succs[b] {
+                    let n_off = next_b * words;
+                    let mut changed = false;
+                    for w in 0..words {
+                        let merged = uninit_in[n_off + w] | cur[w];
+                        if merged != uninit_in[n_off + w] {
+                            uninit_in[n_off + w] = merged;
+                            changed = true;
+                        }
+                    }
+                    if changed && !fqueued[next_b] {
+                        fqueued[next_b] = true;
+                        fqueue.push_back(next_b);
+                    }
+                }
+            }
+        }
+        let mut unwritten_read = vec![false; ncells];
+        for (b, range) in blocks.iter().enumerate() {
+            let off = b * words;
+            cur.copy_from_slice(&uninit_in[off..off + words]);
+            for i in range.clone() {
+                for &c in &line_uses[i] {
+                    if cur[c / 64] & (1 << (c % 64)) != 0 {
+                        unwritten_read[c] = true;
+                    }
+                }
+                if let Some(c) = line_def[i] {
+                    cur[c / 64] &= !(1 << (c % 64));
+                }
+            }
+        }
+
+        let mut kept: HashSet<i64> = escaped.clone();
+        let mut sorted_escaped: Vec<i64> = escaped.into_iter().collect();
+        sorted_escaped.sort_unstable();
+        for c in sorted_escaped {
+            for j in (c + 1)..=max_cell_i64 {
+                if addressed_starts.contains(&j) {
+                    break;
+                }
+                let ju = j as usize;
+                if dangling_write[ju] || unwritten_read[ju] {
+                    kept.insert(j);
+                } else {
+                    break;
+                }
+            }
+        }
+        let kept_roots: HashSet<usize> = kept
+            .iter()
+            .filter_map(|&c| (0..=max_cell_i64).contains(&c).then(|| uf_find(&mut parent, c as usize)))
+            .collect();
+        for c in 0..=max_cell {
+            if kept_roots.contains(&uf_find(&mut parent, c)) {
+                kept.insert(c as i64);
+            }
+        }
+        Ok(kept)
+    }
+
+    fn record_cell_unions(
+        &self,
+        text: &str,
+        state: &State,
+        parent: &mut [usize],
+        union_range: &impl Fn(&mut [usize], i64, i64),
+    ) {
+        if text.starts_with("Array.") {
+            if let Some(args) = statement_call(text, "Array.Clear").filter(|a| a.len() == 3 && a[0] == "stack") {
+                if let (Some(c), Some(n)) = (integer(args[1]), integer(args[2])) {
+                    if n > 1 {
+                        union_range(parent, c, c + n - 1);
+                    }
+                }
+            } else if let Some(args) = statement_call(text, "Array.Copy").filter(|a| a.len() == 5) {
+                if let Some(n) = integer(args[4]).filter(|&n| n > 1) {
+                    if args[0] == "stack" {
+                        if let Some(c) = integer(args[1]) {
+                            union_range(parent, c, c + n - 1);
+                        }
+                    }
+                    if args[2] == "stack" {
+                        if let Some(c) = integer(args[3]) {
+                            union_range(parent, c, c + n - 1);
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        if text.starts_with("Vm.Intrinsic(") {
+            if let Some(args) = statement_call(text, "Vm.Intrinsic") {
+                if args.len() == 4 && args[0] == "\"clear_bytes\"" && args[1] == "0" {
+                    if let (Some(pos), Some(size)) =
+                        (self.resolve(args[2], state).filter(|p| stack_position(*p)), integer(args[3]))
+                    {
+                        if size > 0 {
+                            union_range(parent, pos / 8, (pos + size - 1) / 8);
+                        }
+                    }
+                } else if args.len() == 5 && matches!(args[0], "\"copy_bytes\"" | "\"move_bytes\"") && args[1] == "0" {
+                    if let Some(size) = integer(args[4]).filter(|&s| s > 0) {
+                        for arg in [args[2], args[3]] {
+                            if let Some(pos) = self.resolve(arg, state).filter(|p| stack_position(*p)) {
+                                union_range(parent, pos / 8, (pos + size - 1) / 8);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if text.starts_with("store_") {
+            if let Some(kind) = text.strip_prefix("store_").and_then(|r| r.split_once('(')).map(|(k, _)| k) {
+                if let Some(args) = statement_call(text, &format!("store_{kind}")).filter(|a| a.len() == 3) {
+                    if let (Some(base), Some(off)) =
+                        (self.resolve(args[0], state).filter(|p| stack_position(*p)), integer(args[1]))
+                    {
+                        let bytes = width(kind).map_or(8, |(_, b)| b);
+                        let end = base.saturating_add(off).saturating_add(bytes - 1);
+                        union_range(parent, base / 8, end / 8);
+                    }
+                }
+            }
+        }
+        if text.contains("load_") {
+            for span in tokens(text) {
+                if text[span.clone()].starts_with("load_") && text[span.end..].starts_with('(') && !member(text, &span) {
+                    if let Some((_, args)) = arguments(text, span.end) {
+                        if args.len() == 2 {
+                            if let (Some(base), Some(off)) = (
+                                self.resolve(&text[args[0].clone()], state).filter(|p| stack_position(*p)),
+                                integer(&text[args[1].clone()]),
+                            ) {
+                                let bytes = width(&text[span.start + "load_".len()..span.end]).map_or(8, |(_, b)| b);
+                                let end = base.saturating_add(off).saturating_add(bytes - 1);
+                                union_range(parent, base / 8, end / 8);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if text.contains("Vm.Intrinsic(\"bytes_equal\", 1, ") {
+            let mut from = 0;
+            while let Some(found) = text[from..].find("Vm.Intrinsic(\"bytes_equal\", 1, ") {
+                let open = from + found + "Vm.Intrinsic".len();
+                from = open;
+                if let Some((_, args)) = arguments(text, open) {
+                    if args.len() == 5 {
+                        if let Some(size) = integer(&text[args[4].clone()]).filter(|&s| s > 0) {
+                            for idx in [2, 3] {
+                                if let Some(pos) =
+                                    self.resolve(&text[args[idx].clone()], state).filter(|p| stack_position(*p))
+                                {
+                                    union_range(parent, pos / 8, (pos + size - 1) / 8);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(callees) = self.callees {
+            if text.contains("Vm.Intrinsic(\"box_from_address<") {
+                let mut from = 0;
+                while let Some(found) = text[from..].find("Vm.Intrinsic(\"box_from_address<") {
+                    let open = from + found + "Vm.Intrinsic".len();
+                    from = open;
+                    if let Some((_, args)) = arguments(text, open) {
+                        if args.len() == 3 && &text[args[1].clone()] == "1" {
+                            if let Some(size) = text[args[0].clone()]
+                                .strip_prefix("\"box_from_address<")
+                                .and_then(|s| s.strip_suffix(">\""))
+                                .and_then(|n| callees.type_size(n))
+                            {
+                                if let Some(pos) =
+                                    self.resolve(&text[args[2].clone()], state).filter(|p| stack_position(*p))
+                                {
+                                    union_range(parent, pos / 8, (pos + size - 1) / 8);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(site) = CallSite::parse(text) {
+                let uses = match site.callee {
+                    Callee::Script(p, pc) => callees.script(p, pc, site.args.len()),
+                    Callee::Local(n) => callees.local(n, site.args.len()),
+                    Callee::Native(n) => callees.native(n, site.args.len()),
+                    Callee::Builtin(ty, m) => callees.builtin(ty, m, site.args.len()),
+                    Callee::Opaque => None,
+                };
+                if let Some(uses) = uses.filter(|u| u.len() == site.args.len()) {
+                    for (arg, &u) in site.args.iter().zip(uses.iter()) {
+                        if let Use::Bounded { lo, hi, .. } = u {
+                            if 0 <= lo && lo <= hi && hi <= 1 << 16 {
+                                if let Some(pos) = self.resolve(arg, state).filter(|p| stack_position(*p)) {
+                                    let end = pos + if hi == lo { lo + 8 } else { hi } - 1;
+                                    union_range(parent, pos / 8, end / 8);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// `locals[3]` and its alias `local_3` are one storage location. Use the alias everywhere, so
@@ -2457,6 +3166,20 @@ pub(super) fn normalize(lines: &[String]) -> Vec<String> {
         text
     };
     lines.iter().map(rename).collect()
+}
+
+/// Rewrite one flat function's prepared frame array partially: discover which cells must stay
+/// in the backing array because their address reaches an un-summarized consumer, crosses a cell
+/// boundary, or shares a multi-cell aggregate with an escaping cell.
+pub(super) fn discover_kept_cells(
+    lines: &[String],
+    effects: &[NativeOutputEffect],
+    callees: Option<&dyn Callees>,
+) -> Result<HashSet<i64>, &'static str> {
+    let Some(model) = Model::new(lines, true, effects, callees, None)? else {
+        return Err("no private array declaration");
+    };
+    model.discover_kept()
 }
 
 /// The same proof for a private frame array that `frame_sroa` has renamed to `stack`.
